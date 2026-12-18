@@ -1,0 +1,3253 @@
+<roblox version="4">
+  <Item class="Lighting" referent="0">
+    <Properties>
+      <string name="Name">Lighting</string>
+      <float name="ClockTime">14</float>
+      <token name="Technology">4</token>
+    </Properties>
+  </Item>
+  <Item class="ReplicatedStorage" referent="1">
+    <Properties>
+      <string name="Name">ReplicatedStorage</string>
+    </Properties>
+    <Item class="Folder" referent="2">
+      <Properties>
+        <string name="Name">Shared</string>
+      </Properties>
+      <Item class="ModuleScript" referent="3">
+        <Properties>
+          <string name="Name">Ballistics</string>
+          <string name="Source"><![CDATA[--!strict
+-- 矢の飛び方。サーバー（当たり判定）とスマホ（見た目）で同じ計算を使う。
+local Config = require(script.Parent.Config)
+
+local Ballistics = {}
+
+-- 練習場のレーンは全部 -Z 向き。横風は +X（右）が正。
+function Ballistics.accel(wind: number): Vector3
+	return Vector3.new(wind, -Config.GRAVITY, 0)
+end
+
+function Ballistics.position(origin: Vector3, vel: Vector3, wind: number, t: number): Vector3
+	return origin + vel * t + Ballistics.accel(wind) * (0.5 * t * t)
+end
+
+function Ballistics.velocity(vel: Vector3, wind: number, t: number): Vector3
+	return vel + Ballistics.accel(wind) * t
+end
+
+function Ballistics.speedFor(draw: number): number
+	return Config.SPEED_MIN + (Config.SPEED_MAX - Config.SPEED_MIN) * draw
+end
+
+-- yaw: 右が正、pitch: 上が正。0,0 で -Z（的の方向）
+function Ballistics.aimDir(yaw: number, pitch: number): Vector3
+	return Vector3.new(math.cos(pitch) * math.sin(yaw), math.sin(pitch), -math.cos(pitch) * math.cos(yaw))
+end
+
+export type Result = {
+	hit: RaycastResult?,
+	pos: Vector3,
+	time: number,
+}
+
+-- 飛んでいく途中を少しずつ光線で調べ、最初に当たった物を返す
+function Ballistics.simulate(origin: Vector3, vel: Vector3, wind: number, params: RaycastParams): Result
+	local h = 1 / 60
+	local t = 0
+	local prev = origin
+	while t < Config.ARROW_MAX_AGE do
+		local nt = t + h
+		local p = Ballistics.position(origin, vel, wind, nt)
+		local seg = p - prev
+		local res = workspace:Raycast(prev, seg, params)
+		if res then
+			local frac = (res.Position - prev).Magnitude / math.max(seg.Magnitude, 1e-6)
+			return { hit = res, pos = res.Position, time = t + h * frac }
+		end
+		prev = p
+		t = nt
+		if p.Y < -50 then
+			break
+		end
+	end
+	return { hit = nil, pos = prev, time = t }
+end
+
+-- 的の面に当たった点から点数を出す（真ん中10点）
+function Ballistics.scoreFor(face: BasePart, hitPos: Vector3): number
+	local normal = face.CFrame.RightVector -- 円柱の軸
+	local rel = hitPos - face.Position
+	local flat = rel - normal * rel:Dot(normal)
+	local r = flat.Magnitude
+	local ringW = Config.TARGET_RADIUS / #Config.RING_SCORES
+	local ring = math.floor(r / ringW) + 1
+	return Config.RING_SCORES[ring] or 0
+end
+
+return Ballistics
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="4">
+        <Properties>
+          <string name="Name">Config</string>
+          <string name="Source"><![CDATA[--!strict
+-- アーチェリーワールド（ロブロックス版）の調整用の数値。試作（Three.js）の値をスタッドに換算している。
+local Config = {}
+
+Config.VERSION = "v0.1.0"
+
+local M = 3.57 -- 1m = 約3.57スタッド
+Config.STUDS_PER_METER = M
+
+-- ---- 弓と矢（試作 src/main.ts の値） ----
+Config.ARROWS_PER_ROUND = 5
+Config.GRAVITY = 9.8 * M
+Config.SPEED_MIN = 18 * M
+Config.SPEED_MAX = 60 * M
+Config.MIN_DRAW = 0.2
+Config.YAW_RATE = math.rad(35)
+Config.PITCH_RATE = math.rad(20)
+Config.FINE_MAX = math.rad(6)
+Config.YAW_LIMIT = 1.0
+Config.PITCH_MIN = math.rad(-10)
+Config.PITCH_MAX = math.rad(45)
+Config.PITCH_START = math.rad(3)
+Config.PREVIEW_RATIO = 0.4
+Config.WIND_MAX = 1.5 * M -- 横風（加速度）
+Config.ARROW_LEN = 0.88 * M
+Config.ARROW_MAX_AGE = 5
+Config.FIRE_COOLDOWN = 0.6
+Config.PC_CHARGE_TIME = 1.0 -- PC: 押しっぱなしで100%になるまでの秒数
+
+-- ---- 的 ----
+Config.TARGET_RADIUS = 1.2 * M
+Config.TARGET_RIM = 0.08 * M
+Config.TARGET_HEIGHT = 1.6 * M
+Config.RING_SCORES = { 10, 8, 6, 4, 2 }
+
+-- 距離（レベルで解放）。coin = コインと順位ポイントの倍率
+Config.DISTANCES = {
+	{ meters = 10, level = 1, mult = 1 },
+	{ meters = 20, level = 2, mult = 1.5 },
+	{ meters = 30, level = 4, mult = 2 },
+	{ meters = 50, level = 6, mult = 3 },
+}
+
+-- ---- 練習場 ----
+Config.LANE_COUNT = 8
+Config.LANE_SPACING = 24
+
+-- ---- 成長 ----
+function Config.xpToNext(level: number): number
+	return 40 + (level - 1) * 30
+end
+Config.ROUND_XP_BONUS = 5
+Config.FRIEND_BONUS = 1.2
+
+-- 弓。trail = 矢の光の色（nil = なし）。強さは全部同じ（見た目だけ違う）
+export type Bow = {
+	id: string,
+	level: number,
+	price: number,
+	color: Color3,
+	trail: Color3?,
+	pass: string?,
+	locked: string?,
+}
+Config.BOWS = {
+	{ id = "wood", level = 1, price = 0, color = Color3.fromRGB(139, 94, 52), trail = nil },
+	{ id = "hunter", level = 5, price = 300, color = Color3.fromRGB(92, 64, 40), trail = Color3.fromRGB(255, 255, 255) },
+	{ id = "ice", level = 10, price = 800, color = Color3.fromRGB(150, 220, 255), trail = Color3.fromRGB(110, 210, 255) },
+	{ id = "fire", level = 15, price = 1500, color = Color3.fromRGB(255, 120, 40), trail = Color3.fromRGB(255, 140, 40) },
+	{ id = "crystal", level = 1, price = 0, color = Color3.fromRGB(80, 220, 120), trail = Color3.fromRGB(80, 255, 130), locked = "boss" },
+	{ id = "thunder", level = 1, price = 0, color = Color3.fromRGB(160, 90, 255), trail = Color3.fromRGB(170, 110, 255), pass = "thunder" },
+} :: { Bow }
+
+function Config.bow(id: string): Bow?
+	for _, b in Config.BOWS do
+		if b.id == id then
+			return b
+		end
+	end
+	return nil
+end
+
+-- 矢の光（弓の色より優先）
+Config.TRAILS = {
+	sun = { color = Color3.fromRGB(255, 210, 60) }, -- 毎日のごほうび7日目
+	rainbow = { color = Color3.fromRGB(255, 80, 200), rainbow = true }, -- ゲームパス
+}
+
+-- ---- 収益（IDは公開時にゲームパス・商品を作ってから入れる。0 = 準備中） ----
+Config.PASSES = {
+	thunder = { id = 0, price = 199 },
+	coins2x = { id = 0, price = 149 },
+	trails = { id = 0, price = 99 },
+}
+Config.PRODUCTS = {
+	coins_s = { id = 0, price = 25, coins = 300 },
+	coins_m = { id = 0, price = 49, coins = 800 },
+}
+
+-- ---- 人が離れにくい仕組み ----
+-- 毎日のごほうび（7日周期）。1日空いても連続は続く、2日空くとリセット
+Config.DAILY_REWARDS = { 50, 75, 100, 150, 200, 300, 500 }
+Config.DAILY_DAY7_TRAIL = "sun"
+Config.DAILY_GRACE_DAYS = 2 -- 前回からこの日数以内なら連続を続ける
+
+-- 1回の滞在で遊んだ時間のごほうび（分, コイン）
+Config.PLAYTIME_REWARDS = {
+	{ minutes = 5, coins = 30 },
+	{ minutes = 10, coins = 50 },
+	{ minutes = 20, coins = 80 },
+	{ minutes = 30, coins = 120 },
+}
+
+-- 今日のおつかい（毎日3つ選ぶ）
+Config.QUESTS = {
+	{ id = "bulls", stat = "bullseye", goal = 3, reward = 100 },
+	{ id = "arrows", stat = "arrows", goal = 30, reward = 60 },
+	{ id = "round30", stat = "round30", goal = 1, reward = 80 },
+	{ id = "rounds", stat = "rounds", goal = 5, reward = 80 },
+	{ id = "far", stat = "farHits", goal = 5, reward = 100 },
+	{ id = "score8", stat = "score8", goal = 10, reward = 90 },
+}
+Config.QUESTS_PER_DAY = 3
+
+Config.FIRST_HIT_COINS = 100
+Config.FIRST_BULLSEYE_COINS = 150
+
+Config.SOUNDS = {
+	shoot = "rbxasset://sounds/swordlunge.wav",
+	hit = "rbxasset://sounds/electronicpingshort.wav",
+	ui = "rbxasset://sounds/button.wav",
+}
+
+function Config.today(): number
+	return math.floor(os.time() / 86400)
+end
+
+return Config
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="5">
+        <Properties>
+          <string name="Name">Text</string>
+          <string name="Source"><![CDATA[--!strict
+-- 画面の文字。英語が基本、日本語の端末では日本語。ほかの言語はロブロックスの自動翻訳に任せる。
+local Text = {}
+
+local S: { [string]: { en: string, ja: string } } = {
+	-- 共通
+	coins = { en = "%d coins", ja = "%d コイン" },
+	level = { en = "Lv %d", ja = "Lv %d" },
+	next_unlock_bow = { en = "Next at Lv %d: %s", ja = "次: Lv%d で%s" },
+	next_unlock_dist = { en = "Next at Lv %d: %dm range", ja = "次: Lv%d で %dm の的" },
+	close = { en = "Close", ja = "閉じる" },
+	-- レーン
+	enter_lane = { en = "Shoot here", ja = "レーンに入る" },
+	open_shop = { en = "Open shop", ja = "お店を開く" },
+	leave_lane = { en = "Leave", ja = "レーンを出る" },
+	distance = { en = "%dm", ja = "%dm" },
+	arrows_left = { en = "Arrows", ja = "残りの矢" },
+	total = { en = "Score %d", ja = "合計 %d 点" },
+	wind_none = { en = "Wind: none", ja = "風: なし" },
+	wind = { en = "Wind: %s %.1f", ja = "風: %s %.1f" },
+	locked_lv = { en = "Lv %d", ja = "Lv%d で解放" },
+	-- 結果
+	pts = { en = "%d", ja = "%d点" },
+	bullseye = { en = "BULLSEYE! 10", ja = "BULLSEYE! 10点" },
+	rim = { en = "Rim  0", ja = "ふち 0点" },
+	miss = { en = "Miss", ja = "はずれ" },
+	result_title = { en = "Round over", ja = "ラウンド終了" },
+	result_score = { en = "%d / %d", ja = "%d / %d 点" },
+	result_coins = { en = "+%d coins", ja = "+%d コイン" },
+	result_xp = { en = "+%d XP", ja = "+%d 経験値" },
+	friend_bonus = { en = "Friend bonus x1.2", ja = "フレンドボーナス 1.2倍" },
+	new_best = { en = "NEW BEST!", ja = "NEW BEST! 自己ベスト更新" },
+	again = { en = "Again", ja = "もう一回" },
+	level_up = { en = "LEVEL UP! Lv %d", ja = "レベルアップ! Lv %d" },
+	unlocked_dist = { en = "%dm range unlocked!", ja = "%dm の的が解放!" },
+	unlocked_bow = { en = "%s is now in the shop!", ja = "%s がお店で買えるように!" },
+	-- チュートリアル
+	tut1 = { en = "Left circle: turn and tilt your bow", ja = "左の丸で、向きと弓の角度を合わせよう" },
+	tut2 = { en = "Pull the right circle down-left... and let go!", ja = "右の丸を左下へ引いて…離すと発射!" },
+	tut3 = { en = "Hit the target!", ja = "的に当てよう!" },
+	tut_pc = { en = "PC: A/D turn, W/S tilt, hold mouse or Space to draw", ja = "PC: A/Dで向き、W/Sで角度、マウスかスペースを押しっぱなしで引く" },
+	first_hit = { en = "First hit! +%d coins", ja = "はじめての命中! +%d コイン" },
+	first_bull = { en = "First bullseye! +%d coins", ja = "はじめてのど真ん中! +%d コイン" },
+	-- 毎日
+	daily = { en = "Daily", ja = "毎日" },
+	daily_title = { en = "Daily reward", ja = "毎日のごほうび" },
+	daily_day = { en = "Day %d", ja = "%d日目" },
+	daily_claim = { en = "Claim", ja = "受け取る" },
+	daily_done = { en = "Come back tomorrow!", ja = "また明日!" },
+	daily_got = { en = "Daily reward +%d coins", ja = "毎日のごほうび +%d コイン" },
+	daily_trail = { en = "Sun trail unlocked!", ja = "太陽の光（矢の光）を手に入れた!" },
+	daily_note = { en = "Miss one day and your streak still counts.", ja = "1日休んでも連続は続きます" },
+	-- おつかい
+	quests = { en = "Quests", ja = "おつかい" },
+	quests_title = { en = "Today's quests", ja = "今日のおつかい" },
+	quest_bulls = { en = "Hit the bullseye %d times", ja = "真ん中に%d回当てる" },
+	quest_arrows = { en = "Shoot %d arrows", ja = "矢を%d本射る" },
+	quest_round30 = { en = "Score 30+ in a round", ja = "1ラウンドで30点以上を取る" },
+	quest_rounds = { en = "Finish %d rounds", ja = "ラウンドを%d回終える" },
+	quest_far = { en = "Hit a 30m+ target %d times", ja = "30m以上の的に%d回当てる" },
+	quest_score8 = { en = "Score 8+ on %d arrows", ja = "8点以上を%d回出す" },
+	quest_done = { en = "Quest done! +%d coins", ja = "おつかい達成! +%d コイン" },
+	quest_reward = { en = "+%d", ja = "+%d" },
+	-- 遊んだ時間
+	playtime_got = { en = "Playtime gift +%d coins", ja = "遊んだ時間のプレゼント +%d コイン" },
+	playtime_next = { en = "Gift in %d:%02d", ja = "プレゼントまで %d:%02d" },
+	-- お店
+	shop = { en = "Shop", ja = "お店" },
+	shop_title = { en = "Bow shop", ja = "弓のお店" },
+	buy = { en = "Buy %d", ja = "%d で買う" },
+	equip = { en = "Equip", ja = "使う" },
+	equipped = { en = "Equipped", ja = "使用中" },
+	need_lv = { en = "Lv %d", ja = "Lv%d から" },
+	from_boss = { en = "Boss reward (soon)", ja = "ボス戦で入手（準備中）" },
+	pass_btn = { en = "%d R$", ja = "%d R$" },
+	soon = { en = "Soon", ja = "準備中" },
+	not_enough = { en = "Not enough coins", ja = "コインが足りません" },
+	bought = { en = "Got %s!", ja = "%s を手に入れた!" },
+	trails_title = { en = "Arrow trails", ja = "矢の光" },
+	trail_none = { en = "Bow color", ja = "弓の色" },
+	trail_sun = { en = "Sun", ja = "太陽" },
+	trail_rainbow = { en = "Rainbow", ja = "虹" },
+	passes_title = { en = "Passes & coins", ja = "ゲームパスとコイン" },
+	pass_coins2x = { en = "2x coins", ja = "コイン2倍" },
+	pass_trails = { en = "Rainbow trail", ja = "虹の矢の光" },
+	pass_thunder = { en = "Thunder bow", ja = "雷の弓" },
+	product_coins_s = { en = "%d coins", ja = "%d コイン" },
+	product_coins_m = { en = "%d coins", ja = "%d コイン" },
+	-- 弓の名前
+	bow_wood = { en = "Wooden Bow", ja = "木の弓" },
+	bow_hunter = { en = "Hunter Bow", ja = "狩人の弓" },
+	bow_ice = { en = "Ice Bow", ja = "氷の弓" },
+	bow_fire = { en = "Fire Bow", ja = "炎の弓" },
+	bow_crystal = { en = "Forest Crystal Bow", ja = "森の結晶の弓" },
+	bow_thunder = { en = "Thunder Bow", ja = "雷の弓" },
+	-- 看板
+	board_today = { en = "Today's Top", ja = "今日のランキング" },
+	board_all = { en = "All-time Top", ja = "歴代ランキング" },
+	board_note = { en = "Round score x range bonus", ja = "ラウンド点 × 距離ボーナス" },
+}
+
+local isJa = false
+function Text.setLocale(localeId: string)
+	isJa = string.sub(string.lower(localeId), 1, 2) == "ja"
+end
+
+function Text.isJa(): boolean
+	return isJa
+end
+
+function Text.get(key: string, ...: any): string
+	local entry = S[key]
+	if not entry then
+		return key
+	end
+	local fmt = if isJa then entry.ja else entry.en
+	if select("#", ...) > 0 then
+		local ok, res = pcall(string.format, fmt, ...)
+		return if ok then res else fmt
+	end
+	return fmt
+end
+
+return Text
+]]></string>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+  <Item class="ServerScriptService" referent="6">
+    <Properties>
+      <string name="Name">ServerScriptService</string>
+    </Properties>
+    <Item class="Folder" referent="7">
+      <Properties>
+        <string name="Name">Server</string>
+      </Properties>
+      <Item class="ModuleScript" referent="8">
+        <Properties>
+          <string name="Name">Data</string>
+          <string name="Source"><![CDATA[--!strict
+-- プレイヤーの保存データ。60秒ごと・退出時・サーバー終了時に保存。
+-- 読み込みに失敗した人のデータは絶対に上書きしない。
+local DataStoreService = game:GetService("DataStoreService")
+local Players = game:GetService("Players")
+
+local Data = {}
+
+local STORE_NAME = "ArcheryWorld_v1"
+
+export type Profile = {
+	coins: number,
+	xp: number,
+	level: number,
+	bows: { [string]: boolean },
+	equipped: string,
+	trails: { [string]: boolean },
+	trail: string, -- "" = 弓の色
+	bests: { [string]: number }, -- 距離ごとの自己ベスト
+	daily: { streak: number, lastDay: number },
+	quests: { day: number, ids: { string }, progress: { [string]: number }, done: { [string]: boolean } },
+	tutorialDone: boolean,
+	firstHit: boolean,
+	firstBull: boolean,
+	rankDay: { day: number, pts: number },
+	rankAll: number,
+	purchases: { string },
+	totalArrows: number,
+}
+
+local function defaults(): Profile
+	return {
+		coins = 0,
+		xp = 0,
+		level = 1,
+		bows = { wood = true },
+		equipped = "wood",
+		trails = {},
+		trail = "",
+		bests = {},
+		daily = { streak = 0, lastDay = 0 },
+		quests = { day = 0, ids = {}, progress = {}, done = {} },
+		tutorialDone = false,
+		firstHit = false,
+		firstBull = false,
+		rankDay = { day = 0, pts = 0 },
+		rankAll = 0,
+		purchases = {},
+		totalArrows = 0,
+	}
+end
+
+-- 古い保存データに新しい項目が足りなければ足す
+local function reconcile(saved: any): Profile
+	local base = defaults() :: any
+	if type(saved) ~= "table" then
+		return base
+	end
+	for k, v in base do
+		if saved[k] == nil then
+			saved[k] = v
+		elseif type(v) == "table" and type(saved[k]) == "table" then
+			for k2, v2 in v do
+				if saved[k][k2] == nil then
+					saved[k][k2] = v2
+				end
+			end
+		end
+	end
+	return saved
+end
+
+local store: DataStore? = nil
+do
+	local ok, res = pcall(function()
+		return DataStoreService:GetDataStore(STORE_NAME)
+	end)
+	if ok then
+		store = res
+	else
+		warn("[Data] DataStore が使えません（Studio では「ゲーム設定 > セキュリティ > API サービスへのアクセス」をオン）:", res)
+	end
+end
+
+local profiles: { [Player]: Profile } = {}
+local loadFailed: { [Player]: boolean } = {}
+
+function Data.load(player: Player): Profile
+	local key = "u_" .. player.UserId
+	local result: any = nil
+	local ok = false
+	if store then
+		for attempt = 1, 3 do
+			local s, res = pcall(function()
+				return (store :: DataStore):GetAsync(key)
+			end)
+			if s then
+				ok = true
+				result = res
+				break
+			end
+			warn("[Data] 読み込み失敗", attempt, res)
+			task.wait(attempt)
+		end
+	end
+	if not ok then
+		loadFailed[player] = true
+	end
+	local profile = reconcile(result)
+	profiles[player] = profile
+	return profile
+end
+
+function Data.get(player: Player): Profile?
+	return profiles[player]
+end
+
+function Data.canSave(player: Player): boolean
+	return store ~= nil and not loadFailed[player] and profiles[player] ~= nil
+end
+
+function Data.save(player: Player): boolean
+	if not Data.canSave(player) then
+		return false
+	end
+	local profile = profiles[player]
+	local key = "u_" .. player.UserId
+	local ok, err = pcall(function()
+		(store :: DataStore):UpdateAsync(key, function()
+			return profile
+		end)
+	end)
+	if not ok then
+		warn("[Data] 保存失敗", player.Name, err)
+	end
+	return ok
+end
+
+function Data.release(player: Player)
+	Data.save(player)
+	profiles[player] = nil
+	loadFailed[player] = nil
+end
+
+function Data.start()
+	task.spawn(function()
+		while true do
+			task.wait(60)
+			for player in profiles do
+				task.spawn(Data.save, player)
+			end
+		end
+	end)
+	game:BindToClose(function()
+		local pending = 0
+		for _, player in Players:GetPlayers() do
+			pending += 1
+			task.spawn(function()
+				Data.save(player)
+				pending -= 1
+			end)
+		end
+		local t0 = os.clock()
+		while pending > 0 and os.clock() - t0 < 25 do
+			task.wait(0.1)
+		end
+	end)
+end
+
+return Data
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="Script" referent="9">
+        <Properties>
+          <string name="Name">Main</string>
+          <token name="RunContext">0</token>
+          <string name="Source"><![CDATA[--!strict
+-- アーチェリーワールド サーバー本体。
+-- 当たり判定・点数・コイン・保存はすべてここで決める（スマホ側の申告は信用しない）。
+local MarketplaceService = game:GetService("MarketplaceService")
+local DataStoreService = game:GetService("DataStoreService")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerScriptService = game:GetService("ServerScriptService")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local Config = require(Shared:WaitForChild("Config"))
+local Ballistics = require(Shared:WaitForChild("Ballistics"))
+local Server = ServerScriptService:WaitForChild("Server")
+local Data = require(Server:WaitForChild("Data"))
+local Map = require(Server:WaitForChild("Map"))
+
+local M = Config.STUDS_PER_METER
+
+-- ---- 通信 ----
+local remotes = Instance.new("Folder")
+remotes.Name = "Remotes"
+local function remote(name: string): RemoteEvent
+	local r = Instance.new("RemoteEvent")
+	r.Name = name
+	r.Parent = remotes
+	return r
+end
+local Fire = remote("Fire") -- スマホ → サーバー: 射った
+local Action = remote("Action") -- スマホ → サーバー: ボタン操作
+local ShotFx = remote("ShotFx") -- サーバー → 全員: 矢を見せる
+local Push = remote("Push") -- サーバー → 1人: 状態・お知らせ
+remotes.Parent = ReplicatedStorage
+
+local map = Map.build()
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Include
+rayParams.FilterDescendantsInstances = { map.range }
+
+-- ---- 状態 ----
+type LaneState = {
+	lane: Map.Lane,
+	meters: number,
+	arrowsLeft: number,
+	score: number,
+	hits: { number },
+	wind: number,
+	lastFire: number,
+	phase: string, -- "aim" | "wait" | "result"
+}
+local laneOf: { [Player]: LaneState } = {}
+local laneTaken: { [number]: Player } = {}
+local passes: { [Player]: { [string]: boolean } } = {}
+local friendOnline: { [Player]: boolean } = {}
+local joinClock: { [Player]: number } = {}
+local playtimeClaimed: { [Player]: number } = {}
+local lastMeters: { [Player]: number } = {}
+local rng = Random.new()
+
+local function toast(player: Player, key: string, ...: any)
+	Push:FireClient(player, "toast", key, { ... })
+end
+
+local function celebrate(player: Player, key: string, ...: any)
+	Push:FireClient(player, "celebrate", key, { ... })
+end
+
+local function distInfo(meters: number)
+	for _, d in Config.DISTANCES do
+		if d.meters == meters then
+			return d
+		end
+	end
+	return Config.DISTANCES[1]
+end
+
+local function bowTrail(p: Data.Profile): (Color3?, boolean)
+	if p.trail ~= "" and p.trails[p.trail] then
+		local t = (Config.TRAILS :: any)[p.trail]
+		if t then
+			return t.color, t.rainbow == true
+		end
+	end
+	local b = Config.bow(p.equipped)
+	return if b then b.trail else nil, false
+end
+
+-- ---- 毎日・おつかい ----
+local function ensureQuests(p: Data.Profile, today: number)
+	if p.quests.day == today and #p.quests.ids == Config.QUESTS_PER_DAY then
+		return
+	end
+	local pool = {}
+	for _, q in Config.QUESTS do
+		table.insert(pool, q.id)
+	end
+	local r = Random.new(today * 7919 + 13)
+	for i = #pool, 2, -1 do
+		local j = r:NextInteger(1, i)
+		pool[i], pool[j] = pool[j], pool[i]
+	end
+	p.quests = { day = today, ids = {}, progress = {}, done = {} }
+	for i = 1, Config.QUESTS_PER_DAY do
+		table.insert(p.quests.ids, pool[i])
+	end
+end
+
+local function questDef(id: string)
+	for _, q in Config.QUESTS do
+		if q.id == id then
+			return q
+		end
+	end
+	return nil
+end
+
+local function dailyNext(p: Data.Profile, today: number): (number, number, boolean)
+	-- 戻り値: 次に受け取る日（1〜7）, 新しい連続日数, 今日受け取れるか
+	if p.daily.lastDay == today then
+		local idx = ((math.max(p.daily.streak, 1) - 1) % 7) + 1
+		return idx, p.daily.streak, false
+	end
+	local streak = 1
+	if p.daily.lastDay > 0 and today - p.daily.lastDay <= Config.DAILY_GRACE_DAYS then
+		streak = p.daily.streak + 1
+	end
+	return ((streak - 1) % 7) + 1, streak, true
+end
+
+local function setLeaderstats(player: Player, p: Data.Profile)
+	local ls = player:FindFirstChild("leaderstats")
+	if ls then
+		local lv = ls:FindFirstChild("Lv") :: IntValue?
+		local coins = ls:FindFirstChild("Coins") :: IntValue?
+		if lv then
+			lv.Value = p.level
+		end
+		if coins then
+			coins.Value = p.coins
+		end
+	end
+end
+
+local function snapshot(player: Player, p: Data.Profile)
+	local today = Config.today()
+	ensureQuests(p, today)
+	local idx, _, canClaim = dailyNext(p, today)
+	local quests = {}
+	for _, id in p.quests.ids do
+		local q = questDef(id)
+		if q then
+			table.insert(quests, { id = id, goal = q.goal, progress = math.min(p.quests.progress[id] or 0, q.goal), done = p.quests.done[id] == true, reward = q.reward })
+		end
+	end
+	local nextPlay = nil
+	local claimed = playtimeClaimed[player] or 0
+	local pr = Config.PLAYTIME_REWARDS[claimed + 1]
+	if pr and joinClock[player] then
+		nextPlay = math.max(0, pr.minutes * 60 - (os.clock() - joinClock[player]))
+	end
+	return {
+		coins = p.coins,
+		level = p.level,
+		xp = p.xp,
+		xpNext = Config.xpToNext(p.level),
+		bows = p.bows,
+		equipped = p.equipped,
+		trails = p.trails,
+		trail = p.trail,
+		bests = p.bests,
+		daily = { index = idx, canClaim = canClaim, streak = p.daily.streak },
+		quests = quests,
+		tutorialDone = p.tutorialDone,
+		playtimeNext = nextPlay,
+		passes = passes[player] or {},
+		canSave = Data.canSave(player),
+	}
+end
+
+local function pushState(player: Player)
+	local p = Data.get(player)
+	if not p then
+		return
+	end
+	setLeaderstats(player, p)
+	Push:FireClient(player, "state", snapshot(player, p))
+end
+
+local function grantCoins(player: Player, p: Data.Profile, n: number)
+	p.coins += math.max(0, math.floor(n))
+	setLeaderstats(player, p)
+end
+
+local function addStat(player: Player, p: Data.Profile, stat: string, n: number)
+	ensureQuests(p, Config.today())
+	for _, id in p.quests.ids do
+		local q = questDef(id)
+		if q and q.stat == stat and not p.quests.done[id] then
+			local v = (p.quests.progress[id] or 0) + n
+			p.quests.progress[id] = v
+			if v >= q.goal then
+				p.quests.done[id] = true
+				grantCoins(player, p, q.reward)
+				toast(player, "quest_done", q.reward)
+			end
+		end
+	end
+end
+
+local function addXp(player: Player, p: Data.Profile, n: number)
+	local ups = {}
+	local dists = {}
+	local bows = {}
+	p.xp += n
+	while p.xp >= Config.xpToNext(p.level) do
+		p.xp -= Config.xpToNext(p.level)
+		p.level += 1
+		table.insert(ups, p.level)
+		for _, d in Config.DISTANCES do
+			if d.level == p.level then
+				table.insert(dists, d.meters)
+			end
+		end
+		for _, b in Config.BOWS do
+			if b.level == p.level and b.price > 0 and not b.pass and not b.locked then
+				table.insert(bows, b.id)
+			end
+		end
+	end
+	setLeaderstats(player, p)
+	return ups, dists, bows
+end
+
+-- ---- ランキング ----
+local rankAllStore: OrderedDataStore? = nil
+pcall(function()
+	rankAllStore = DataStoreService:GetOrderedDataStore("Rank_All_v1")
+end)
+local function rankDayStore(day: number): OrderedDataStore?
+	local ok, s = pcall(function()
+		return DataStoreService:GetOrderedDataStore("Rank_Day_v1_" .. day)
+	end)
+	return if ok then s else nil
+end
+
+local function updateRanking(player: Player, p: Data.Profile, pts: number)
+	if pts <= 0 then
+		return
+	end
+	local today = Config.today()
+	if p.rankDay.day ~= today then
+		p.rankDay = { day = today, pts = 0 }
+	end
+	local key = tostring(player.UserId)
+	if pts > p.rankDay.pts then
+		p.rankDay.pts = pts
+		local s = rankDayStore(today)
+		if s then
+			task.spawn(pcall, function()
+				(s :: OrderedDataStore):SetAsync(key, pts)
+			end)
+		end
+	end
+	if pts > p.rankAll then
+		p.rankAll = pts
+		if rankAllStore then
+			task.spawn(pcall, function()
+				(rankAllStore :: OrderedDataStore):SetAsync(key, pts)
+			end)
+		end
+	end
+end
+
+local nameCache: { [number]: string } = {}
+local function nameOf(userId: number): string
+	if nameCache[userId] then
+		return nameCache[userId]
+	end
+	local ok, n = pcall(function()
+		return Players:GetNameFromUserIdAsync(userId)
+	end)
+	local name = if ok then n else ("#" .. userId)
+	nameCache[userId] = name
+	return name
+end
+
+local function renderBoard(frame: Frame, title: string, rows: { { name: string, pts: number } })
+	frame:ClearAllChildren()
+	local list = Instance.new("UIListLayout")
+	list.Padding = UDim.new(0, 4)
+	list.Parent = frame
+	local function line(text: string, size: number, color: Color3)
+		local l = Instance.new("TextLabel")
+		l.Size = UDim2.new(1, -20, 0, size)
+		l.BackgroundTransparency = 1
+		l.Text = text
+		l.TextScaled = true
+		l.Font = Enum.Font.FredokaOne
+		l.TextColor3 = color
+		l.Parent = frame
+	end
+	line(title, 70, Color3.fromRGB(255, 214, 80))
+	line("Round score x range bonus / ラウンド点 × 距離ボーナス", 26, Color3.fromRGB(190, 190, 200))
+	if #rows == 0 then
+		line("---", 34, Color3.fromRGB(200, 200, 200))
+	end
+	for i, r in rows do
+		line(string.format("%d. %s   %d", i, r.name, r.pts), 34, if i <= 3 then Color3.fromRGB(255, 255, 255) else Color3.fromRGB(210, 210, 215))
+	end
+end
+
+local function fetchTop(s: OrderedDataStore?): { { name: string, pts: number } }
+	local rows = {}
+	if not s then
+		return rows
+	end
+	local ok, pages = pcall(function()
+		return (s :: OrderedDataStore):GetSortedAsync(false, 10)
+	end)
+	if not ok then
+		return rows
+	end
+	for _, e in (pages :: DataStorePages):GetCurrentPage() do
+		local uid = tonumber(e.key)
+		table.insert(rows, { name = if uid then nameOf(uid) else tostring(e.key), pts = e.value })
+	end
+	return rows
+end
+
+task.spawn(function()
+	while true do
+		renderBoard(map.boards.today, "Today's Top / 今日のランキング", fetchTop(rankDayStore(Config.today())))
+		renderBoard(map.boards.all, "All-time Top / 歴代ランキング", fetchTop(rankAllStore))
+		task.wait(60)
+	end
+end)
+
+-- ---- 弓を手に持たせる（仮の見た目） ----
+local function attachBow(character: Model, bowId: string)
+	local old = character:FindFirstChild("HeldBow")
+	if old then
+		old:Destroy()
+	end
+	local hand = (character:FindFirstChild("LeftHand") or character:FindFirstChild("Left Arm")) :: BasePart?
+	if not hand then
+		return
+	end
+	local b = Config.bow(bowId) or Config.BOWS[1]
+	local model = Instance.new("Model")
+	model.Name = "HeldBow"
+	local base = hand.CFrame * CFrame.new(0, -0.2, -0.3)
+	local function bp(size: Vector3, cf: CFrame, color: Color3, material: Enum.Material)
+		local p = Instance.new("Part")
+		p.Size = size
+		p.CFrame = base * cf
+		p.Color = color
+		p.Material = material
+		p.CanCollide = false
+		p.CanQuery = false
+		p.CanTouch = false
+		p.Massless = true
+		p.Anchored = false
+		p.Parent = model
+		local w = Instance.new("WeldConstraint")
+		w.Part0 = hand
+		w.Part1 = p
+		w.Parent = p
+		return p
+	end
+	local mat = if b.trail then Enum.Material.Neon else Enum.Material.Wood
+	bp(Vector3.new(0.3, 0.9, 0.3), CFrame.new(), Color3.fromRGB(60, 40, 25), Enum.Material.Fabric)
+	for _, sy in { 1, -1 } do
+		bp(Vector3.new(0.22, 1.6, 0.22), CFrame.new(0, sy * 1.15, -0.2) * CFrame.Angles(math.rad(sy * 18), 0, 0), b.color, mat)
+		bp(Vector3.new(0.18, 1.2, 0.18), CFrame.new(0, sy * 2.35, 0.05) * CFrame.Angles(math.rad(sy * -20), 0, 0), b.color, mat)
+	end
+	bp(Vector3.new(0.05, 5.6, 0.05), CFrame.new(0, 0, 0.45), Color3.fromRGB(240, 240, 240), Enum.Material.SmoothPlastic)
+	model.Parent = character
+end
+
+-- ---- レーン ----
+local function setLaneAttrs(player: Player, st: LaneState?)
+	if not st then
+		for _, k in { "Lane", "LaneMeters", "ArrowsLeft", "RoundScore", "Wind", "LanePhase", "StandCF", "TargetPos" } do
+			player:SetAttribute(k, nil)
+		end
+		return
+	end
+	player:SetAttribute("Lane", st.lane.index)
+	player:SetAttribute("LaneMeters", st.meters)
+	player:SetAttribute("ArrowsLeft", st.arrowsLeft)
+	player:SetAttribute("RoundScore", st.score)
+	player:SetAttribute("Wind", st.wind)
+	player:SetAttribute("LanePhase", st.phase)
+	player:SetAttribute("StandCF", st.lane.standCF)
+	player:SetAttribute("TargetPos", st.lane.face.Position)
+end
+
+local function resetRound(player: Player, st: LaneState)
+	st.arrowsLeft = Config.ARROWS_PER_ROUND
+	st.score = 0
+	st.hits = {}
+	st.wind = math.round((rng:NextNumber() * 2 - 1) * (Config.WIND_MAX / M) * 10) / 10 * M
+	st.phase = "aim"
+	st.lastFire = 0
+	setLaneAttrs(player, st)
+end
+
+local function freeLane(player: Player, teleport: boolean)
+	local st = laneOf[player]
+	if not st then
+		return
+	end
+	laneOf[player] = nil
+	if laneTaken[st.lane.index] == player then
+		laneTaken[st.lane.index] = nil
+	end
+	st.lane.prompt.Enabled = true
+	setLaneAttrs(player, nil)
+	local character = player.Character
+	local hum = character and character:FindFirstChildOfClass("Humanoid")
+	if hum then
+		hum.WalkSpeed = 16
+		hum.JumpHeight = 7.2
+		hum.AutoRotate = true
+	end
+	if teleport and character then
+		character:PivotTo(st.lane.standCF * CFrame.new(0, 0, 9))
+	end
+end
+
+local function enterLane(player: Player, index: number)
+	if laneOf[player] or laneTaken[index] then
+		return
+	end
+	local lane = map.lanes[index]
+	local character = player.Character
+	local hum = character and character:FindFirstChildOfClass("Humanoid")
+	local p = Data.get(player)
+	if not lane or not character or not hum or hum.Health <= 0 or not p then
+		return
+	end
+	laneTaken[index] = player
+	lane.prompt.Enabled = false
+	local meters = lastMeters[player] or 10
+	if p.level < distInfo(meters).level then
+		meters = 10
+	end
+	lane:setDistance(meters)
+	local st: LaneState = {
+		lane = lane,
+		meters = meters,
+		arrowsLeft = Config.ARROWS_PER_ROUND,
+		score = 0,
+		hits = {},
+		wind = 0,
+		lastFire = 0,
+		phase = "aim",
+	}
+	laneOf[player] = st
+	hum.WalkSpeed = 0
+	hum.JumpHeight = 0
+	hum.AutoRotate = false
+	character:PivotTo(lane.standCF)
+	resetRound(player, st)
+end
+
+for _, lane in map.lanes do
+	lane.prompt.Triggered:Connect(function(player)
+		enterLane(player, lane.index)
+	end)
+end
+
+local function finishRound(player: Player, st: LaneState)
+	if laneOf[player] ~= st or st.phase ~= "wait" then
+		return
+	end
+	local p = Data.get(player)
+	if not p then
+		return
+	end
+	local d = distInfo(st.meters)
+	local base = math.floor(st.score * d.mult + 0.5)
+	local coins = base
+	local friend = friendOnline[player] == true
+	if friend then
+		coins = math.floor(coins * Config.FRIEND_BONUS + 0.5)
+	end
+	local pp = passes[player]
+	if pp and pp.coins2x then
+		coins *= 2
+	end
+	grantCoins(player, p, coins)
+	local xp = st.score + Config.ROUND_XP_BONUS
+	local ups, dists, bows = addXp(player, p, xp)
+	local key = tostring(st.meters)
+	local newBest = st.score > 0 and st.score > (p.bests[key] or 0)
+	if newBest then
+		p.bests[key] = st.score
+	end
+	addStat(player, p, "rounds", 1)
+	if st.score >= 30 then
+		addStat(player, p, "round30", 1)
+	end
+	updateRanking(player, p, base)
+	st.phase = "result"
+	setLaneAttrs(player, st)
+	Push:FireClient(player, "roundResult", {
+		score = st.score,
+		max = Config.ARROWS_PER_ROUND * Config.RING_SCORES[1],
+		hits = st.hits,
+		meters = st.meters,
+		coins = coins,
+		xp = xp,
+		friend = friend,
+		newBest = newBest,
+		levelUps = ups,
+		unlockedDists = dists,
+		unlockedBows = bows,
+	})
+	pushState(player)
+end
+
+Fire.OnServerEvent:Connect(function(player: Player, origin: any, dir: any, draw: any)
+	if typeof(origin) ~= "Vector3" or typeof(dir) ~= "Vector3" or type(draw) ~= "number" then
+		return
+	end
+	local st = laneOf[player]
+	local p = Data.get(player)
+	if not st or not p or st.phase ~= "aim" or st.arrowsLeft <= 0 then
+		return
+	end
+	local now = os.clock()
+	if now - st.lastFire < Config.FIRE_COOLDOWN - 0.1 then
+		return
+	end
+	if draw ~= draw or draw < Config.MIN_DRAW then
+		return
+	end
+	draw = math.min(draw, 1)
+	local mag = dir.Magnitude
+	if mag < 0.5 or mag > 1.5 or mag ~= mag then
+		return
+	end
+	dir = dir.Unit
+	local pitch = math.asin(math.clamp(dir.Y, -1, 1))
+	if pitch < Config.PITCH_MIN - Config.FINE_MAX - 0.05 or pitch > Config.PITCH_MAX + Config.FINE_MAX + 0.05 then
+		return
+	end
+	local character = player.Character
+	local hrp = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+	if not hrp or (origin - hrp.Position).Magnitude > 8 then
+		return
+	end
+
+	st.lastFire = now
+	st.arrowsLeft -= 1
+	local vel = dir * Ballistics.speedFor(draw)
+	local res = Ballistics.simulate(origin, vel, st.wind, rayParams)
+	local score = 0
+	local onTarget = false
+	if res.hit and res.hit.Instance == st.lane.face then
+		onTarget = true
+		score = Ballistics.scoreFor(st.lane.face, res.pos)
+	end
+	local trailColor, rainbow = bowTrail(p)
+	ShotFx:FireAllClients(player, origin, vel, st.wind, res.pos, res.time, score, onTarget, trailColor, rainbow)
+
+	st.score += score
+	table.insert(st.hits, score)
+	player:SetAttribute("ArrowsLeft", st.arrowsLeft)
+
+	p.totalArrows += 1
+	addStat(player, p, "arrows", 1)
+	if score == 10 then
+		addStat(player, p, "bullseye", 1)
+	end
+	if score >= 8 then
+		addStat(player, p, "score8", 1)
+	end
+	if score > 0 and st.meters >= 30 then
+		addStat(player, p, "farHits", 1)
+	end
+
+	local firstHit = score > 0 and not p.firstHit
+	local firstBull = score == 10 and not p.firstBull
+	if firstHit then
+		p.firstHit = true
+		p.tutorialDone = true
+		grantCoins(player, p, Config.FIRST_HIT_COINS)
+	end
+	if firstBull then
+		p.firstBull = true
+		grantCoins(player, p, Config.FIRST_BULLSEYE_COINS)
+	end
+
+	local last = st.arrowsLeft == 0
+	if last then
+		st.phase = "wait"
+	end
+	task.delay(res.time, function()
+		if laneOf[player] ~= st then
+			return
+		end
+		player:SetAttribute("RoundScore", st.score)
+		player:SetAttribute("LanePhase", st.phase)
+		if firstBull then
+			celebrate(player, "first_bull", Config.FIRST_BULLSEYE_COINS)
+		elseif firstHit then
+			celebrate(player, "first_hit", Config.FIRST_HIT_COINS)
+		end
+		pushState(player)
+	end)
+	if last then
+		task.delay(res.time + 0.9, finishRound, player, st)
+	end
+end)
+
+-- ---- ボタン操作 ----
+local function buyBow(player: Player, p: Data.Profile, id: string)
+	local b = Config.bow(id)
+	if not b or b.pass or b.locked or p.bows[id] then
+		return
+	end
+	if p.level < b.level then
+		toast(player, "need_lv", b.level)
+		return
+	end
+	if p.coins < b.price then
+		toast(player, "not_enough")
+		return
+	end
+	p.coins -= b.price
+	p.bows[id] = true
+	p.equipped = id
+	if player.Character then
+		attachBow(player.Character, id)
+	end
+	toast(player, "bought", "@bow_" .. id)
+end
+
+local handlers: { [string]: (Player, Data.Profile, any) -> () } = {
+	again = function(player, _p, _v)
+		local st = laneOf[player]
+		if st and st.phase == "result" then
+			resetRound(player, st)
+		end
+	end,
+	distance = function(player, p, v)
+		local st = laneOf[player]
+		if not st or type(v) ~= "number" then
+			return
+		end
+		local d = distInfo(v)
+		if d.meters ~= v or p.level < d.level then
+			return
+		end
+		local fresh = st.phase == "aim" and st.arrowsLeft == Config.ARROWS_PER_ROUND
+		if st.phase ~= "result" and not fresh then
+			return
+		end
+		st.meters = v
+		lastMeters[player] = v
+		st.lane:setDistance(v)
+		resetRound(player, st)
+	end,
+	leave = function(player, _p, _v)
+		freeLane(player, true)
+	end,
+	claimDaily = function(player, p, _v)
+		local today = Config.today()
+		local idx, streak, can = dailyNext(p, today)
+		if not can then
+			return
+		end
+		p.daily = { streak = streak, lastDay = today }
+		local amount = Config.DAILY_REWARDS[idx]
+		grantCoins(player, p, amount)
+		toast(player, "daily_got", amount)
+		if idx == 7 and not p.trails[Config.DAILY_DAY7_TRAIL] then
+			p.trails[Config.DAILY_DAY7_TRAIL] = true
+			celebrate(player, "daily_trail")
+		end
+	end,
+	buyBow = function(player, p, v)
+		if type(v) == "string" then
+			buyBow(player, p, v)
+		end
+	end,
+	equipBow = function(player, p, v)
+		if type(v) == "string" and p.bows[v] and Config.bow(v) then
+			p.equipped = v
+			if player.Character then
+				attachBow(player.Character, v)
+			end
+		end
+	end,
+	equipTrail = function(_player, p, v)
+		if v == "" or (type(v) == "string" and p.trails[v]) then
+			p.trail = v
+		end
+	end,
+	buyPass = function(player, _p, v)
+		local info = type(v) == "string" and (Config.PASSES :: any)[v]
+		if not info or info.id == 0 then
+			toast(player, "soon")
+			return
+		end
+		MarketplaceService:PromptGamePassPurchase(player, info.id)
+	end,
+	buyProduct = function(player, _p, v)
+		local info = type(v) == "string" and (Config.PRODUCTS :: any)[v]
+		if not info or info.id == 0 then
+			toast(player, "soon")
+			return
+		end
+		MarketplaceService:PromptProductPurchase(player, info.id)
+	end,
+	tutorialDone = function(_player, p, _v)
+		p.tutorialDone = true
+	end,
+	requestState = function(_player, _p, _v) end,
+}
+
+local lastAction: { [Player]: number } = {}
+Action.OnServerEvent:Connect(function(player: Player, name: any, value: any)
+	if type(name) ~= "string" then
+		return
+	end
+	local h = handlers[name]
+	local p = Data.get(player)
+	if not h or not p then
+		return
+	end
+	local now = os.clock()
+	if lastAction[player] and now - lastAction[player] < 0.15 then
+		return
+	end
+	lastAction[player] = now
+	h(player, p, value)
+	pushState(player)
+end)
+
+-- ---- ゲームパス・商品 ----
+local function applyPasses(player: Player, p: Data.Profile)
+	local pp = passes[player] or {}
+	if pp.thunder then
+		p.bows.thunder = true
+	end
+	if pp.trails then
+		p.trails.rainbow = true
+	end
+end
+
+local function checkPasses(player: Player)
+	local owned = {}
+	for key, info in Config.PASSES :: any do
+		if info.id ~= 0 then
+			local ok, has = pcall(function()
+				return MarketplaceService:UserOwnsGamePassAsync(player.UserId, info.id)
+			end)
+			owned[key] = ok and has == true
+		end
+	end
+	passes[player] = owned
+end
+
+MarketplaceService.PromptGamePassPurchaseFinished:Connect(function(player: Player, passId: number, purchased: boolean)
+	if not purchased then
+		return
+	end
+	for key, info in Config.PASSES :: any do
+		if info.id == passId then
+			passes[player] = passes[player] or {}
+			passes[player][key] = true
+		end
+	end
+	local p = Data.get(player)
+	if p then
+		applyPasses(player, p)
+		pushState(player)
+	end
+end)
+
+MarketplaceService.ProcessReceipt = function(receipt)
+	local player = Players:GetPlayerByUserId(receipt.PlayerId)
+	local p = player and Data.get(player)
+	if not player or not p or not Data.canSave(player) then
+		return Enum.ProductPurchaseDecision.NotProcessedYet
+	end
+	for _, id in p.purchases do
+		if id == receipt.PurchaseId then
+			return Enum.ProductPurchaseDecision.PurchaseGranted
+		end
+	end
+	local product = nil
+	for _, info in Config.PRODUCTS :: any do
+		if info.id == receipt.ProductId then
+			product = info
+		end
+	end
+	if not product then
+		return Enum.ProductPurchaseDecision.NotProcessedYet
+	end
+	grantCoins(player, p, product.coins)
+	table.insert(p.purchases, receipt.PurchaseId)
+	while #p.purchases > 50 do
+		table.remove(p.purchases, 1)
+	end
+	if not Data.save(player) then
+		-- 保存できなかったら取り消して次の機会に
+		p.coins -= product.coins
+		table.remove(p.purchases)
+		return Enum.ProductPurchaseDecision.NotProcessedYet
+	end
+	toast(player, "result_coins", product.coins)
+	pushState(player)
+	return Enum.ProductPurchaseDecision.PurchaseGranted
+end
+
+-- ---- フレンド ----
+local function refreshFriends()
+	local list = Players:GetPlayers()
+	for _, a in list do
+		local found = false
+		for _, b in list do
+			if a ~= b then
+				local ok, yes = pcall(function()
+					return a:IsFriendsWith(b.UserId)
+				end)
+				if ok and yes then
+					found = true
+					break
+				end
+			end
+		end
+		friendOnline[a] = found
+	end
+end
+
+-- ---- 入退室 ----
+local function onCharacter(player: Player, character: Model)
+	local p = Data.get(player)
+	task.defer(function()
+		if p then
+			attachBow(character, p.equipped)
+		end
+	end)
+	local hum = character:WaitForChild("Humanoid", 10) :: Humanoid?
+	if hum then
+		hum.Died:Connect(function()
+			freeLane(player, false)
+		end)
+	end
+end
+
+local function onPlayerAdded(player: Player)
+	local ls = Instance.new("Folder")
+	ls.Name = "leaderstats"
+	local lv = Instance.new("IntValue")
+	lv.Name = "Lv"
+	lv.Parent = ls
+	local coins = Instance.new("IntValue")
+	coins.Name = "Coins"
+	coins.Parent = ls
+	ls.Parent = player
+
+	local p = Data.load(player)
+	if player.Parent == nil then
+		Data.release(player)
+		return
+	end
+	joinClock[player] = os.clock()
+	playtimeClaimed[player] = 0
+	checkPasses(player)
+	applyPasses(player, p)
+	if not p.bows[p.equipped] then
+		p.equipped = "wood"
+	end
+	player:SetAttribute("DataReady", true)
+	player.CharacterAdded:Connect(function(c)
+		onCharacter(player, c)
+	end)
+	if player.Character then
+		onCharacter(player, player.Character)
+	end
+	pushState(player)
+	task.spawn(refreshFriends)
+end
+
+Players.PlayerAdded:Connect(onPlayerAdded)
+for _, pl in Players:GetPlayers() do
+	task.spawn(onPlayerAdded, pl)
+end
+
+Players.PlayerRemoving:Connect(function(player)
+	freeLane(player, false)
+	Data.release(player)
+	passes[player] = nil
+	friendOnline[player] = nil
+	joinClock[player] = nil
+	playtimeClaimed[player] = nil
+	lastMeters[player] = nil
+	lastAction[player] = nil
+	task.spawn(refreshFriends)
+end)
+
+-- 遊んだ時間のごほうび
+task.spawn(function()
+	while true do
+		task.wait(5)
+		for player, t0 in joinClock do
+			local p = Data.get(player)
+			local claimed = playtimeClaimed[player] or 0
+			local nextR = Config.PLAYTIME_REWARDS[claimed + 1]
+			if p and nextR and os.clock() - t0 >= nextR.minutes * 60 then
+				playtimeClaimed[player] = claimed + 1
+				grantCoins(player, p, nextR.coins)
+				toast(player, "playtime_got", nextR.coins)
+				pushState(player)
+			end
+		end
+	end
+end)
+
+Data.start()
+print("[ArcheryWorld] server ready", Config.VERSION)
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="10">
+        <Properties>
+          <string name="Name">Map</string>
+          <string name="Source"><![CDATA[--!strict
+-- 練習場（ロビー）をパーツで組み立てる。見た目は仮。あとで Meshy のモデルに差し替える。
+local Lighting = game:GetService("Lighting")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Config = require(ReplicatedStorage.Shared.Config)
+
+local Map = {}
+
+export type Lane = {
+	index: number,
+	x: number,
+	standCF: CFrame,
+	target: Model,
+	face: BasePart,
+	meters: number,
+	setDistance: (self: Lane, meters: number) -> (),
+	pad: BasePart,
+	prompt: ProximityPrompt,
+}
+
+export type Built = {
+	range: Folder, -- 矢が当たる物（地面・的・柵）
+	lanes: { Lane },
+	boards: { today: Frame, all: Frame },
+	shopPrompt: ProximityPrompt,
+	spawn: SpawnLocation,
+}
+
+local M = Config.STUDS_PER_METER
+local DECK_TOP = 1
+local STAND_Z = 3
+
+local function part(props: { [string]: any }, parent: Instance): Part
+	local p = Instance.new("Part")
+	p.Anchored = true
+	p.TopSurface = Enum.SurfaceType.Smooth
+	p.BottomSurface = Enum.SurfaceType.Smooth
+	if props.Shape then
+		p.Shape = props.Shape -- 形を先に決めてから大きさを入れる
+	end
+	for k, v in props do
+		(p :: any)[k] = v
+	end
+	p.Parent = parent
+	return p
+end
+
+local function sign(parent: Instance, cf: CFrame, size: Vector3, text: string, bg: Color3, fg: Color3, face: Enum.NormalId?): Part
+	local p = part({ Name = "Sign", Size = size, CFrame = cf, Color = bg, Material = Enum.Material.SmoothPlastic }, parent)
+	local gui = Instance.new("SurfaceGui")
+	gui.Face = face or Enum.NormalId.Back -- 指定なしは +Z（手前）を向く
+	gui.SizingMode = Enum.SurfaceGuiSizingMode.PixelsPerStud
+	gui.PixelsPerStud = 40
+	gui.Parent = p
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.fromScale(1, 1)
+	label.BackgroundTransparency = 1
+	label.Text = text
+	label.TextScaled = true
+	label.Font = Enum.Font.FredokaOne
+	label.TextColor3 = fg
+	label.Parent = gui
+	return p
+end
+
+local function buildTarget(parent: Instance, name: string): (Model, BasePart)
+	local model = Instance.new("Model")
+	model.Name = name
+	local R = Config.TARGET_RADIUS
+	local rim = Config.TARGET_RIM
+	-- 円柱は X 軸が向き。Y 軸まわりに90度回して Z 方向（射手の方）へ向ける
+	local rot = CFrame.Angles(0, math.rad(90), 0)
+	local face = part({
+		Name = "Face",
+		Shape = Enum.PartType.Cylinder,
+		Size = Vector3.new(0.6, (R + rim) * 2, (R + rim) * 2),
+		CFrame = rot,
+		Color = Color3.fromRGB(245, 245, 240),
+		Material = Enum.Material.SmoothPlastic,
+	}, model)
+	local colors = {
+		Color3.fromRGB(255, 214, 40), -- 10
+		Color3.fromRGB(230, 50, 50), -- 8
+		Color3.fromRGB(40, 140, 230), -- 6
+		Color3.fromRGB(30, 30, 35), -- 4
+	}
+	for i = 4, 1, -1 do
+		local rr = R * i / #Config.RING_SCORES
+		part({
+			Name = "Ring" .. i,
+			Shape = Enum.PartType.Cylinder,
+			Size = Vector3.new(0.05, rr * 2, rr * 2),
+			CFrame = CFrame.new(0, 0, 0.3 + (5 - i) * 0.02) * rot,
+			Color = colors[i],
+			Material = Enum.Material.SmoothPlastic,
+			CanCollide = false,
+			CanQuery = false,
+			CanTouch = false,
+		}, model)
+	end
+	local wood = Color3.fromRGB(120, 80, 45)
+	for _, sx in { -1, 1 } do
+		part({
+			Name = "Leg",
+			Size = Vector3.new(0.5, Config.TARGET_HEIGHT + R, 0.5),
+			CFrame = CFrame.new(sx * R * 0.7, -(Config.TARGET_HEIGHT) / 2 + 0.2, -0.8) * CFrame.Angles(math.rad(-12), 0, 0),
+			Color = wood,
+			Material = Enum.Material.Wood,
+		}, model)
+	end
+	model.PrimaryPart = face
+	model.Parent = parent
+	return model, face
+end
+
+function Map.build(): Built
+	local root = Instance.new("Folder")
+	root.Name = "Lobby"
+	root.Parent = workspace
+	local range = Instance.new("Folder")
+	range.Name = "Range"
+	range.Parent = root
+	local deco = Instance.new("Folder")
+	deco.Name = "Deco"
+	deco.Parent = root
+
+	-- 地面
+	part({
+		Name = "Ground",
+		Size = Vector3.new(700, 2, 700),
+		Position = Vector3.new(0, -1, -60),
+		Color = Color3.fromRGB(96, 168, 72),
+		Material = Enum.Material.Grass,
+	}, range)
+
+	local laneCount = Config.LANE_COUNT
+	local spacing = Config.LANE_SPACING
+	local width = laneCount * spacing + 24
+
+	-- 木のデッキ
+	part({
+		Name = "Deck",
+		Size = Vector3.new(width, DECK_TOP, 26),
+		Position = Vector3.new(0, DECK_TOP / 2, 10),
+		Color = Color3.fromRGB(160, 110, 65),
+		Material = Enum.Material.WoodPlanks,
+	}, range)
+	-- 手前の柵（腰の高さ）
+	part({
+		Name = "Rail",
+		Size = Vector3.new(width, 0.6, 0.6),
+		Position = Vector3.new(0, DECK_TOP + 3, -2.5),
+		Color = Color3.fromRGB(110, 72, 40),
+		Material = Enum.Material.Wood,
+		CanCollide = true,
+	}, range)
+	for i = 0, laneCount do
+		local x = (i - laneCount / 2) * spacing
+		part({
+			Name = "Post",
+			Size = Vector3.new(0.8, 3.6, 0.8),
+			Position = Vector3.new(x, DECK_TOP + 1.8, -2.5),
+			Color = Color3.fromRGB(110, 72, 40),
+			Material = Enum.Material.Wood,
+		}, range)
+	end
+	-- 射場の左右と奥の壁
+	local far = 50 * M + 30
+	for _, sx in { -1, 1 } do
+		part({
+			Name = "SideFence",
+			Size = Vector3.new(1, 6, far),
+			Position = Vector3.new(sx * (width / 2 + 2), 3, -far / 2),
+			Color = Color3.fromRGB(130, 88, 50),
+			Material = Enum.Material.WoodPlanks,
+		}, range)
+	end
+	part({
+		Name = "Backstop",
+		Size = Vector3.new(width + 6, 18, 4),
+		Position = Vector3.new(0, 9, -far),
+		Color = Color3.fromRGB(110, 150, 80),
+		Material = Enum.Material.Grass,
+	}, range)
+
+	-- 距離の線と看板
+	for _, d in Config.DISTANCES do
+		local z = -d.meters * M
+		part({
+			Name = "Line" .. d.meters,
+			Size = Vector3.new(width - 4, 0.05, 0.4),
+			Position = Vector3.new(0, 0.03, z + 3),
+			Color = Color3.fromRGB(255, 255, 255),
+			Material = Enum.Material.SmoothPlastic,
+			CanQuery = false,
+			CanCollide = false,
+		}, deco)
+		for _, sx in { -1, 1 } do
+			sign(
+				deco,
+				CFrame.new(sx * (width / 2 - 3), 1.2, z + 4),
+				Vector3.new(4, 2, 0.3),
+				d.meters .. "m",
+				Color3.fromRGB(255, 205, 40),
+				Color3.fromRGB(40, 30, 20)
+			)
+		end
+	end
+
+	-- レーン
+	local lanes: { Lane } = {}
+	for i = 1, laneCount do
+		local x = (i - (laneCount + 1) / 2) * spacing
+		local standCF = CFrame.new(x, DECK_TOP + 3, STAND_Z) -- 体の中心の高さ。-Z を向く
+		local pad = part({
+			Name = "Pad" .. i,
+			Size = Vector3.new(7, 0.1, 7),
+			Position = Vector3.new(x, DECK_TOP + 0.05, STAND_Z),
+			Color = Color3.fromRGB(255, 205, 40),
+			Material = Enum.Material.Neon,
+			Transparency = 0.35,
+			CanCollide = false,
+			CanQuery = false,
+		}, deco)
+		local post = part({
+			Name = "LanePost" .. i,
+			Size = Vector3.new(1, 4, 1),
+			Position = Vector3.new(x + 5, DECK_TOP + 2, STAND_Z + 4),
+			Color = Color3.fromRGB(110, 72, 40),
+			Material = Enum.Material.Wood,
+		}, deco)
+		sign(deco, CFrame.new(x + 5, DECK_TOP + 4.6, STAND_Z + 4.6), Vector3.new(2.4, 1.4, 0.2), tostring(i), Color3.fromRGB(30, 30, 35), Color3.fromRGB(255, 255, 255))
+		local prompt = Instance.new("ProximityPrompt")
+		prompt.Name = "LanePrompt"
+		prompt.ActionText = "Shoot here"
+		prompt.ObjectText = "Lane " .. i
+		prompt.HoldDuration = 0
+		prompt.MaxActivationDistance = 12
+		prompt.RequiresLineOfSight = false
+		prompt:SetAttribute("Lane", i)
+		prompt.Parent = post
+
+		local target, face = buildTarget(range, "Target" .. i)
+		local lane = {
+			index = i,
+			x = x,
+			standCF = standCF,
+			target = target,
+			face = face,
+			meters = 10,
+			pad = pad,
+			prompt = prompt,
+		} :: any
+		function lane.setDistance(self: Lane, meters: number)
+			self.meters = meters
+			self.target:PivotTo(CFrame.new(self.x, Config.TARGET_HEIGHT, -meters * M) * CFrame.Angles(0, math.rad(90), 0))
+		end
+		lane:setDistance(10)
+		table.insert(lanes, lane :: Lane)
+	end
+
+	-- スポーン
+	local spawn = Instance.new("SpawnLocation")
+	spawn.Anchored = true
+	spawn.Size = Vector3.new(12, 1, 12)
+	spawn.Position = Vector3.new(0, 0.5, 44)
+	spawn.Color = Color3.fromRGB(200, 170, 120)
+	spawn.Material = Enum.Material.Slate
+	spawn.Neutral = true
+	spawn.Duration = 0
+	spawn.Parent = deco
+	-- デッキへの段
+	part({
+		Name = "Step",
+		Size = Vector3.new(width, 0.5, 4),
+		Position = Vector3.new(0, 0.25, 25),
+		Color = Color3.fromRGB(150, 100, 60),
+		Material = Enum.Material.WoodPlanks,
+	}, range)
+
+	-- お店の小屋
+	local hut = Instance.new("Model")
+	hut.Name = "ShopHut"
+	hut.Parent = deco
+	local hutZ = 78
+	local wallC = Color3.fromRGB(225, 195, 150)
+	part({ Name = "Floor", Size = Vector3.new(36, 1, 22), Position = Vector3.new(0, 0.5, hutZ), Color = Color3.fromRGB(150, 110, 70), Material = Enum.Material.WoodPlanks }, hut)
+	part({ Name = "Back", Size = Vector3.new(36, 14, 1), Position = Vector3.new(0, 7, hutZ + 11), Color = wallC, Material = Enum.Material.WoodPlanks }, hut)
+	for _, sx in { -1, 1 } do
+		part({ Name = "Side", Size = Vector3.new(1, 14, 22), Position = Vector3.new(sx * 18, 7, hutZ), Color = wallC, Material = Enum.Material.WoodPlanks }, hut)
+		part({ Name = "Roof", Size = Vector3.new(22, 1, 26), CFrame = CFrame.new(sx * 9.5, 16, hutZ) * CFrame.Angles(0, 0, math.rad(sx * -22)), Color = Color3.fromRGB(150, 60, 45), Material = Enum.Material.Slate }, hut)
+	end
+	local counter = part({ Name = "Counter", Size = Vector3.new(16, 3.5, 3), Position = Vector3.new(0, 2.75, hutZ - 6), Color = Color3.fromRGB(120, 80, 45), Material = Enum.Material.Wood }, hut)
+	-- 壁に飾った弓（色見本）
+	for i, b in Config.BOWS do
+		local bx = -12.5 + (i - 1) * 5
+		part({ Name = "RackBow", Size = Vector3.new(0.4, 6, 0.4), Position = Vector3.new(bx, 8, hutZ + 10.2), Color = b.color, Material = Enum.Material.SmoothPlastic, CanCollide = false }, hut)
+	end
+	sign(hut, CFrame.new(0, 13.5, hutZ - 11.2), Vector3.new(14, 3, 0.4), "BOW SHOP", Color3.fromRGB(60, 40, 25), Color3.fromRGB(255, 220, 120), Enum.NormalId.Front)
+	local shopPrompt = Instance.new("ProximityPrompt")
+	shopPrompt.Name = "ShopPrompt"
+	shopPrompt.ActionText = "Open shop"
+	shopPrompt.ObjectText = "Shop"
+	shopPrompt.HoldDuration = 0
+	shopPrompt.MaxActivationDistance = 14
+	shopPrompt.RequiresLineOfSight = false
+	shopPrompt.Parent = counter
+
+	-- ランキング看板
+	local function board(x: number, key: string): Frame
+		local p = part({ Name = "Board_" .. key, Size = Vector3.new(22, 16, 1), Position = Vector3.new(x, 11, 32), Color = Color3.fromRGB(35, 35, 40), Material = Enum.Material.SmoothPlastic }, deco)
+		for _, sx in { -1, 1 } do
+			part({ Name = "BoardLeg", Size = Vector3.new(1, 6, 1), Position = Vector3.new(x + sx * 9, 1.5, 32), Color = Color3.fromRGB(110, 72, 40), Material = Enum.Material.Wood }, deco)
+		end
+		local gui = Instance.new("SurfaceGui")
+		gui.Name = "BoardGui"
+		gui.Face = Enum.NormalId.Back
+		gui.SizingMode = Enum.SurfaceGuiSizingMode.PixelsPerStud
+		gui.PixelsPerStud = 30
+		gui.Parent = p
+		local frame = Instance.new("Frame")
+		frame.Name = key
+		frame.Size = UDim2.fromScale(1, 1)
+		frame.BackgroundTransparency = 1
+		frame.Parent = gui
+		return frame
+	end
+	local boards = { today = board(-(width / 2) - 16, "today"), all = board(width / 2 + 16, "all") }
+
+	-- 観客席
+	for row = 0, 3 do
+		part({
+			Name = "Bleacher",
+			Size = Vector3.new(30, 1 + row * 1.6, 4),
+			Position = Vector3.new(width / 2 + 16, (1 + row * 1.6) / 2, 50 + row * 4),
+			Color = Color3.fromRGB(170, 120, 75),
+			Material = Enum.Material.WoodPlanks,
+		}, deco)
+	end
+
+	-- 木（ブロック風）
+	local rng = Random.new(7)
+	local placed = 0
+	while placed < 70 do
+		local x = rng:NextNumber(-320, 320)
+		local z = rng:NextNumber(-380, 240)
+		local outside = math.abs(x) > width / 2 + 30 or z > 110 or z < -far - 15
+		if outside then
+			placed += 1
+			local h = rng:NextNumber(8, 16)
+			part({ Name = "Trunk", Size = Vector3.new(2.5, h, 2.5), Position = Vector3.new(x, h / 2, z), Color = Color3.fromRGB(105, 70, 40), Material = Enum.Material.Wood }, deco)
+			local s = rng:NextNumber(9, 14)
+			part({ Name = "Leaves", Size = Vector3.new(s, s * 0.8, s), Position = Vector3.new(x, h + s * 0.3, z), Color = Color3.fromRGB(60 + rng:NextInteger(0, 30), 140 + rng:NextInteger(0, 40), 60), Material = Enum.Material.Grass }, deco)
+		end
+	end
+
+	-- 光（昼）
+	Lighting.ClockTime = 14
+	Lighting.Brightness = 2.5
+	Lighting.EnvironmentDiffuseScale = 0.8
+	Lighting.EnvironmentSpecularScale = 0.6
+	if not Lighting:FindFirstChildOfClass("Atmosphere") then
+		local atm = Instance.new("Atmosphere")
+		atm.Density = 0.25
+		atm.Haze = 1
+		atm.Color = Color3.fromRGB(200, 220, 240)
+		atm.Parent = Lighting
+	end
+	if not Lighting:FindFirstChildOfClass("BloomEffect") then
+		local bloom = Instance.new("BloomEffect")
+		bloom.Intensity = 0.4
+		bloom.Threshold = 1.6
+		bloom.Parent = Lighting
+	end
+
+	return {
+		range = range,
+		lanes = lanes,
+		boards = boards,
+		shopPrompt = shopPrompt,
+		spawn = spawn,
+	}
+end
+
+return Map
+]]></string>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+  <Item class="StarterPlayer" referent="11">
+    <Properties>
+      <string name="Name">StarterPlayer</string>
+    </Properties>
+    <Item class="StarterPlayerScripts" referent="12">
+      <Properties>
+        <string name="Name">StarterPlayerScripts</string>
+      </Properties>
+      <Item class="LocalScript" referent="13">
+        <Properties>
+          <string name="Name">Client</string>
+          <string name="Source"><![CDATA[--!strict
+-- アーチェリーワールド スマホ・PC 側。操作、カメラ、矢の見た目、画面の表示。
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+local LocalizationService = game:GetService("LocalizationService")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local Config = require(Shared:WaitForChild("Config"))
+local Ballistics = require(Shared:WaitForChild("Ballistics"))
+local Text = require(Shared:WaitForChild("Text"))
+local Sticks = require(script:WaitForChild("Sticks"))
+local Ui = require(script:WaitForChild("Ui"))
+local T = Text.get
+
+local player = Players.LocalPlayer
+local camera = workspace.CurrentCamera
+
+pcall(function()
+	Text.setLocale(LocalizationService.RobloxLocaleId)
+end)
+
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local Fire = Remotes:WaitForChild("Fire") :: RemoteEvent
+local Action = Remotes:WaitForChild("Action") :: RemoteEvent
+local ShotFx = Remotes:WaitForChild("ShotFx") :: RemoteEvent
+local Push = Remotes:WaitForChild("Push") :: RemoteEvent
+
+local lobby = workspace:WaitForChild("Lobby")
+local range = lobby:WaitForChild("Range")
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Include
+rayParams.FilterDescendantsInstances = { range }
+
+-- ---- 画面 ----
+local gui = Instance.new("ScreenGui")
+gui.Name = "ArcheryHud"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = player:WaitForChild("PlayerGui")
+
+local function sendAction(name: string, value: any?)
+	Action:FireServer(name, value)
+end
+
+local ui = Ui.new(gui, sendAction)
+local leftStick, rightStick = Sticks.new(gui)
+leftStick.frame.Visible = false
+rightStick.frame.Visible = false
+
+-- 看板の文字を自分の言語に
+local function localizePrompt(p: Instance)
+	if p:IsA("ProximityPrompt") then
+		if p.Name == "LanePrompt" then
+			p.ActionText = T("enter_lane")
+		elseif p.Name == "ShopPrompt" then
+			p.ActionText = T("open_shop")
+			p.ObjectText = T("shop")
+		end
+	end
+end
+for _, d in lobby:GetDescendants() do
+	localizePrompt(d)
+end
+lobby.DescendantAdded:Connect(localizePrompt)
+
+ProximityPromptService.PromptTriggered:Connect(function(prompt)
+	if prompt.Name == "ShopPrompt" then
+		ui.openPanel("shop")
+	end
+end)
+
+-- ---- サーバーからのお知らせ ----
+local shownDaily = false
+local tutorialStep: number? = nil
+
+Push.OnClientEvent:Connect(function(kind: string, a: any, b: any)
+	if kind == "state" then
+		ui.setState(a)
+		if not shownDaily and a.daily.canClaim then
+			shownDaily = true
+			ui.openPanel("daily")
+		end
+		if a.tutorialDone and tutorialStep then
+			tutorialStep = nil
+			ui.setTutorial(nil)
+		end
+	elseif kind == "toast" then
+		ui.toast(Ui.format(a, b))
+		Ui.playSound(Config.SOUNDS.ui)
+	elseif kind == "celebrate" then
+		ui.celebrate(Ui.format(a, b))
+	elseif kind == "roundResult" then
+		task.delay(0.3, function()
+			ui.showResult(a)
+		end)
+	end
+end)
+
+-- ---- 矢の見た目 ----
+local arrowFolder = Instance.new("Folder")
+arrowFolder.Name = "LocalArrows"
+arrowFolder.Parent = workspace
+
+type Flying = {
+	model: Model,
+	head: BasePart,
+	origin: Vector3,
+	vel: Vector3,
+	wind: number,
+	hitPos: Vector3,
+	time: number,
+	t0: number,
+	onLand: (() -> ())?,
+}
+local flying: { Flying } = {}
+local stuck: { Model } = {}
+
+local function makeArrow(trailColor: Color3?, rainbow: boolean): (Model, BasePart)
+	local model = Instance.new("Model")
+	model.Name = "Arrow"
+	local len = Config.ARROW_LEN
+	local shaft = Instance.new("Part")
+	shaft.Name = "Shaft"
+	shaft.Size = Vector3.new(0.12, 0.12, len)
+	shaft.Color = Color3.fromRGB(200, 160, 110)
+	shaft.Material = Enum.Material.Wood
+	local head = Instance.new("Part")
+	head.Name = "Head"
+	head.Size = Vector3.new(0.22, 0.22, 0.4)
+	head.Color = Color3.fromRGB(170, 170, 180)
+	head.Material = Enum.Material.Metal
+	local fl = Instance.new("Part")
+	fl.Name = "Fletch"
+	fl.Size = Vector3.new(0.4, 0.05, 0.5)
+	fl.Color = trailColor or Color3.fromRGB(240, 240, 240)
+	fl.Material = Enum.Material.SmoothPlastic
+	for _, p in { shaft, head, fl } do
+		p.Anchored = true
+		p.CanCollide = false
+		p.CanQuery = false
+		p.CanTouch = false
+		p.CastShadow = false
+		p.Parent = model
+	end
+	if trailColor then
+		local a0 = Instance.new("Attachment")
+		a0.Position = Vector3.new(0, 0.12, 0)
+		a0.Parent = shaft
+		local a1 = Instance.new("Attachment")
+		a1.Position = Vector3.new(0, -0.12, 0)
+		a1.Parent = shaft
+		local tr = Instance.new("Trail")
+		tr.Attachment0 = a0
+		tr.Attachment1 = a1
+		tr.Lifetime = 0.35
+		tr.LightEmission = 1
+		tr.FaceCamera = true
+		tr.WidthScale = NumberSequence.new(1, 0)
+		if rainbow then
+			tr.Color = ColorSequence.new({
+				ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 60, 60)),
+				ColorSequenceKeypoint.new(0.25, Color3.fromRGB(255, 220, 60)),
+				ColorSequenceKeypoint.new(0.5, Color3.fromRGB(80, 230, 100)),
+				ColorSequenceKeypoint.new(0.75, Color3.fromRGB(70, 160, 255)),
+				ColorSequenceKeypoint.new(1, Color3.fromRGB(200, 90, 255)),
+			})
+		else
+			tr.Color = ColorSequence.new(trailColor)
+		end
+		tr.Transparency = NumberSequence.new(0.1, 1)
+		tr.Parent = shaft
+	end
+	model.PrimaryPart = head
+	model.Parent = arrowFolder
+	return model, head
+end
+
+-- 矢じりの位置 tip、向き dir に矢を置く
+local function placeArrow(model: Model, tip: Vector3, dir: Vector3)
+	if dir.Magnitude < 1e-4 then
+		return
+	end
+	local d = dir.Unit
+	local up = if math.abs(d.Y) > 0.99 then Vector3.xAxis else Vector3.yAxis
+	local cf = CFrame.lookAt(tip, tip + d, up)
+	local len = Config.ARROW_LEN
+	local shaft = model:FindFirstChild("Shaft") :: BasePart
+	local head = model:FindFirstChild("Head") :: BasePart
+	local fl = model:FindFirstChild("Fletch") :: BasePart
+	head.CFrame = cf * CFrame.new(0, 0, 0.1)
+	shaft.CFrame = cf * CFrame.new(0, 0, len / 2)
+	fl.CFrame = cf * CFrame.new(0, 0, len - 0.3)
+end
+
+local function spawnFlight(origin: Vector3, vel: Vector3, wind: number, hitPos: Vector3, time: number, trailColor: Color3?, rainbow: boolean, onLand: (() -> ())?)
+	local model, head = makeArrow(trailColor, rainbow)
+	placeArrow(model, origin, vel)
+	table.insert(flying, { model = model, head = head, origin = origin, vel = vel, wind = wind, hitPos = hitPos, time = time, t0 = os.clock(), onLand = onLand })
+end
+
+local function stepArrows()
+	local now = os.clock()
+	for i = #flying, 1, -1 do
+		local f = flying[i]
+		local t = now - f.t0
+		if t >= f.time then
+			local v = Ballistics.velocity(f.vel, f.wind, f.time)
+			placeArrow(f.model, f.hitPos + v.Unit * 0.4, v)
+			table.remove(flying, i)
+			table.insert(stuck, f.model)
+			local m = f.model
+			task.delay(10, function()
+				local idx = table.find(stuck, m)
+				if idx then
+					table.remove(stuck, idx)
+				end
+				m:Destroy()
+			end)
+			while #stuck > 60 do
+				local old = table.remove(stuck, 1)
+				if old then
+					old:Destroy()
+				end
+			end
+			if f.onLand then
+				f.onLand()
+			end
+		else
+			placeArrow(f.model, Ballistics.position(f.origin, f.vel, f.wind, t), Ballistics.velocity(f.vel, f.wind, t))
+		end
+	end
+end
+
+local function myTrail(): (Color3?, boolean)
+	local s = ui.state
+	if not s then
+		return nil, false
+	end
+	if s.trail ~= "" and s.trails[s.trail] then
+		local t = (Config.TRAILS :: any)[s.trail]
+		if t then
+			return t.color, t.rainbow == true
+		end
+	end
+	local b = Config.bow(s.equipped)
+	return if b then b.trail else nil, false
+end
+
+-- ---- 軌道の点線 ----
+local DOTS = 24
+local dots: { BasePart } = {}
+for i = 1, DOTS do
+	local d = Instance.new("Part")
+	d.Name = "AimDot"
+	d.Shape = Enum.PartType.Ball
+	d.Size = Vector3.new(0.35, 0.35, 0.35)
+	d.Anchored = true
+	d.CanCollide = false
+	d.CanQuery = false
+	d.CanTouch = false
+	d.CastShadow = false
+	d.Material = Enum.Material.Neon
+	d.Color = Color3.fromRGB(255, 240, 180)
+	d.Transparency = 1
+	d.Parent = arrowFolder
+	dots[i] = d
+end
+local function hideDots()
+	for _, d in dots do
+		d.Transparency = 1
+	end
+end
+
+-- ---- レーンのモード ----
+local inLane = false
+local standCF = CFrame.new()
+local targetPos = Vector3.zero
+local baseYaw = 0
+local basePitch = Config.PITCH_START
+local fineYaw, finePitch = 0, 0
+local draw = 0
+local fullDrawBuzzed = false
+local busyUntil = 0
+local pcCharging = false
+local pcCharge = 0
+local leftUsedTime = 0
+local lastArrowPos: Vector3? = nil
+local lookNow: Vector3? = nil
+
+type Pending = { t0: number }
+local pendingShots: { Pending } = {}
+
+local controls: any = nil
+pcall(function()
+	local pm = require(player:WaitForChild("PlayerScripts"):WaitForChild("PlayerModule") :: any)
+	controls = pm:GetControls()
+end)
+
+local function laneInfo()
+	local lane = player:GetAttribute("Lane")
+	if not lane then
+		return nil
+	end
+	return {
+		lane = lane,
+		meters = player:GetAttribute("LaneMeters") or 10,
+		arrowsLeft = player:GetAttribute("ArrowsLeft") or 0,
+		score = player:GetAttribute("RoundScore") or 0,
+		wind = player:GetAttribute("Wind") or 0,
+		phase = player:GetAttribute("LanePhase") or "aim",
+	}
+end
+
+local function setTouchControls(on: boolean)
+	pcall(function()
+		GuiService.TouchControlsEnabled = on
+	end)
+	if controls then
+		pcall(function()
+			if on then
+				controls:Enable()
+			else
+				controls:Disable()
+			end
+		end)
+	end
+end
+
+local function enterLaneMode()
+	inLane = true
+	standCF = player:GetAttribute("StandCF") or CFrame.new()
+	targetPos = player:GetAttribute("TargetPos") or (standCF.Position + Vector3.new(0, 0, -36))
+	baseYaw = 0
+	basePitch = Config.PITCH_START
+	fineYaw, finePitch = 0, 0
+	lookNow = nil
+	setTouchControls(false)
+	camera.CameraType = Enum.CameraType.Scriptable
+	leftStick.frame.Visible = true
+	rightStick.frame.Visible = true
+	local s = ui.state
+	if s and not s.tutorialDone then
+		tutorialStep = 1
+		ui.setTutorial(1)
+	end
+end
+
+local function exitLaneMode()
+	inLane = false
+	setTouchControls(true)
+	camera.CameraType = Enum.CameraType.Custom
+	local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+	if hum then
+		camera.CameraSubject = hum
+	end
+	leftStick.frame.Visible = false
+	rightStick.frame.Visible = false
+	Sticks.reset(leftStick)
+	Sticks.reset(rightStick)
+	hideDots()
+	ui.hideResult()
+	ui.setTutorial(nil)
+	tutorialStep = nil
+	pcCharging = false
+	draw = 0
+end
+
+local function refreshLane()
+	local info = laneInfo()
+	if info and not inLane then
+		enterLaneMode()
+	elseif not info and inLane then
+		exitLaneMode()
+	end
+	if info then
+		targetPos = player:GetAttribute("TargetPos") or targetPos
+		if info.phase == "aim" and info.arrowsLeft == Config.ARROWS_PER_ROUND then
+			ui.hideResult()
+		end
+	end
+	ui.setLane(info)
+end
+for _, k in { "Lane", "LaneMeters", "ArrowsLeft", "RoundScore", "Wind", "LanePhase", "TargetPos" } do
+	player:GetAttributeChangedSignal(k):Connect(refreshLane)
+end
+refreshLane()
+
+local function canShoot(): boolean
+	local info = laneInfo()
+	return inLane and info ~= nil and info.phase == "aim" and info.arrowsLeft > 0 and os.clock() >= busyUntil
+end
+
+local function aimDirection(): Vector3
+	return Ballistics.aimDir(baseYaw + fineYaw, basePitch + finePitch)
+end
+
+local function launchPoint(): Vector3
+	local flat = Ballistics.aimDir(baseYaw + fineYaw, 0)
+	return standCF.Position + Vector3.new(0, 1.3, 0) + flat * 1.6
+end
+
+-- 右の丸: 引いた反対方向へ飛ぶ。基準は「左下へ引く = 右上（的の方）」。ずれを微調整に使う
+local function updateFineAim()
+	local s = rightStick.state
+	if s.mag <= 0 then
+		return
+	end
+	local ax, ay = -s.x, -s.y
+	local rx, ry = math.sqrt(0.5), math.sqrt(0.5)
+	local theta = math.atan2(rx * ay - ry * ax, rx * ax + ry * ay)
+	theta = math.clamp(theta, -math.pi / 2, math.pi / 2)
+	local t = theta / (math.pi / 2)
+	finePitch = t * Config.FINE_MAX
+	fineYaw = -t * Config.FINE_MAX
+end
+
+local function shoot(power: number)
+	local info = laneInfo()
+	if not info then
+		return
+	end
+	local origin = launchPoint()
+	local dir = aimDirection()
+	local vel = dir * Ballistics.speedFor(power)
+	local res = Ballistics.simulate(origin, vel, info.wind, rayParams)
+	local color, rainbow = myTrail()
+	busyUntil = os.clock() + math.max(Config.FIRE_COOLDOWN, res.time + 0.5)
+	table.insert(pendingShots, { t0 = os.clock() })
+	lastArrowPos = nil
+	spawnFlight(origin, vel, info.wind, res.pos, res.time, color, rainbow, function()
+		lastArrowPos = res.pos
+	end)
+	Fire:FireServer(origin, dir, power)
+	Ui.playSound(Config.SOUNDS.shoot)
+	if tutorialStep and tutorialStep < 3 then
+		tutorialStep = 3
+		ui.setTutorial(3)
+	end
+end
+
+rightStick.onStart = function()
+	fullDrawBuzzed = false
+end
+rightStick.onEnd = function(last)
+	if canShoot() and last.mag >= Config.MIN_DRAW then
+		shoot(last.mag)
+	end
+	draw = 0
+	fineYaw, finePitch = 0, 0
+end
+
+-- PC: スペースかマウス（丸の外）を押しっぱなしで引く
+UserInputService.InputBegan:Connect(function(input, processed)
+	if processed or not inLane then
+		return
+	end
+	if input.KeyCode == Enum.KeyCode.Space or input.UserInputType == Enum.UserInputType.MouseButton1 then
+		task.defer(function()
+			if not rightStick.state.active and not leftStick.state.active and canShoot() then
+				pcCharging = true
+				pcCharge = 0
+			end
+		end)
+	end
+end)
+UserInputService.InputEnded:Connect(function(input)
+	if not pcCharging then
+		return
+	end
+	if input.KeyCode == Enum.KeyCode.Space or input.UserInputType == Enum.UserInputType.MouseButton1 then
+		pcCharging = false
+		if canShoot() and pcCharge >= Config.MIN_DRAW then
+			shoot(pcCharge)
+		end
+		pcCharge = 0
+		draw = 0
+	end
+end)
+
+local function keyAxis(pos: Enum.KeyCode, neg: Enum.KeyCode, pos2: Enum.KeyCode, neg2: Enum.KeyCode): number
+	local v = 0
+	if UserInputService:IsKeyDown(pos) or UserInputService:IsKeyDown(pos2) then
+		v += 1
+	end
+	if UserInputService:IsKeyDown(neg) or UserInputService:IsKeyDown(neg2) then
+		v -= 1
+	end
+	return v
+end
+
+-- 他の人の矢と、自分の矢の点数
+ShotFx.OnClientEvent:Connect(function(shooter: Player, origin: Vector3, vel: Vector3, wind: number, hitPos: Vector3, time: number, score: number, onTarget: boolean, trailColor: Color3?, rainbow: boolean)
+	if shooter == player then
+		local p = table.remove(pendingShots, 1)
+		local t0 = if p then p.t0 else os.clock()
+		local wait = math.max(0, t0 + time - os.clock())
+		task.delay(wait, function()
+			if score == 10 then
+				ui.popup(T("bullseye"), true)
+				Ui.playSound(Config.SOUNDS.hit)
+			elseif score > 0 then
+				ui.popup(T("pts", score), false)
+				Ui.playSound(Config.SOUNDS.hit)
+			elseif onTarget then
+				ui.popup(T("rim"), false)
+			else
+				ui.popup(T("miss"), false)
+			end
+		end)
+	else
+		spawnFlight(origin, vel, wind, hitPos, time, trailColor, rainbow, nil)
+	end
+end)
+
+-- ---- 毎フレーム ----
+RunService.RenderStepped:Connect(function(dt)
+	dt = math.min(dt, 1 / 20)
+	stepArrows()
+	if not inLane then
+		return
+	end
+
+	-- 左の丸（PC は A/D・W/S・矢印キー）: 向きと弓の角度。離すとそのまま保持
+	local lx = leftStick.state.x + keyAxis(Enum.KeyCode.D, Enum.KeyCode.A, Enum.KeyCode.Right, Enum.KeyCode.Left)
+	local ly = leftStick.state.y + keyAxis(Enum.KeyCode.W, Enum.KeyCode.S, Enum.KeyCode.Up, Enum.KeyCode.Down)
+	lx, ly = math.clamp(lx, -1, 1), math.clamp(ly, -1, 1)
+	baseYaw = math.clamp(baseYaw + lx * Config.YAW_RATE * dt, -Config.YAW_LIMIT, Config.YAW_LIMIT)
+	basePitch = math.clamp(basePitch + ly * Config.PITCH_RATE * dt, Config.PITCH_MIN, Config.PITCH_MAX)
+	if tutorialStep == 1 then
+		if math.abs(lx) + math.abs(ly) > 0.3 then
+			leftUsedTime += dt
+			if leftUsedTime > 0.6 then
+				tutorialStep = 2
+				ui.setTutorial(2)
+			end
+		end
+	end
+
+	if rightStick.state.active and canShoot() then
+		draw = rightStick.state.mag
+		updateFineAim()
+		if draw >= 0.999 and not fullDrawBuzzed then
+			fullDrawBuzzed = true
+			Ui.playSound(Config.SOUNDS.ui)
+		end
+	elseif pcCharging then
+		pcCharge = math.min(1, pcCharge + dt / Config.PC_CHARGE_TIME)
+		draw = pcCharge
+		fineYaw, finePitch = 0, 0
+	elseif not rightStick.state.active then
+		draw = 0
+	end
+
+	-- 体の向き
+	local character = player.Character
+	local hrp = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+	if hrp then
+		hrp.CFrame = CFrame.new(standCF.Position) * CFrame.Angles(0, -(baseYaw + fineYaw), 0)
+	end
+
+	-- 軌道の点線（手前 40% だけ）
+	local info = laneInfo()
+	if draw > 0 and canShoot() and info then
+		local o = launchPoint()
+		local v = aimDirection() * Ballistics.speedFor(draw)
+		local pts = {}
+		local h = 1 / 30
+		local t = 0
+		while t < Config.ARROW_MAX_AGE do
+			local p = Ballistics.position(o, v, info.wind, t)
+			if p.Y < 0 then
+				break
+			end
+			table.insert(pts, p)
+			t += h
+		end
+		local n = math.max(2, math.floor(#pts * Config.PREVIEW_RATIO))
+		for i, d in dots do
+			local idx = math.floor((i - 1) / (DOTS - 1) * (n - 1)) + 1
+			local p = pts[idx]
+			if p then
+				d.Position = p
+				d.Transparency = 0.15
+			else
+				d.Transparency = 1
+			end
+		end
+	else
+		hideDots()
+	end
+
+	-- カメラ: 右うしろから的の方を見る（キャラは左下、的は右上に見える）
+	local back = 10
+	local camPos = standCF.Position + Vector3.new(5.5, 4.5, back)
+	local dist = math.max(standCF.Position.Z - targetPos.Z, 20)
+	local lookBase = Vector3.new(standCF.Position.X + math.sin(baseYaw) * dist, targetPos.Y - 1.5, standCF.Position.Z - math.cos(baseYaw) * dist)
+	local goal = lookBase
+	if #flying > 0 then
+		goal = lookBase:Lerp(flying[#flying].head.Position, 0.35)
+	elseif lastArrowPos and os.clock() < busyUntil then
+		goal = lookBase:Lerp(lastArrowPos, 0.35)
+	end
+	local cur = lookNow or goal
+	cur = cur:Lerp(goal, 1 - math.exp(-dt * 4))
+	lookNow = cur
+	camera.CFrame = CFrame.lookAt(camPos, cur)
+	camera.FieldOfView = 60
+end)
+
+-- 初回: 状態をもらう
+task.spawn(function()
+	while not player:GetAttribute("DataReady") do
+		task.wait(0.2)
+	end
+	sendAction("requestState")
+end)
+
+player.CharacterAdded:Connect(function()
+	if inLane then
+		exitLaneMode()
+	end
+end)
+]]></string>
+        </Properties>
+        <Item class="ModuleScript" referent="14">
+          <Properties>
+            <string name="Name">Sticks</string>
+            <string name="Source"><![CDATA[--!strict
+-- 2つの丸（バーチャルスティック）。左右同時タッチ対応。マウスでも動く。
+-- 値は x: 右が+、y: 上が+、mag: 0〜1（不感帯を除いた後）
+local UserInputService = game:GetService("UserInputService")
+
+local DEADZONE = 0.1
+
+export type State = { active: boolean, x: number, y: number, mag: number }
+export type Stick = {
+	frame: Frame,
+	knob: Frame,
+	state: State,
+	input: InputObject?,
+	onStart: (() -> ())?,
+	onEnd: ((last: State) -> ())?,
+	enabled: boolean,
+}
+
+local Sticks = {}
+
+local function make(parent: Instance, side: string, color: Color3): Stick
+	local frame = Instance.new("Frame")
+	frame.Name = "Stick_" .. side
+	frame.AnchorPoint = Vector2.new(0.5, 0.5)
+	frame.Size = UDim2.fromOffset(150, 150)
+	frame.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	frame.BackgroundTransparency = 0.75
+	frame.Active = false
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(1, 0)
+	corner.Parent = frame
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = color
+	stroke.Thickness = 3
+	stroke.Transparency = 0.2
+	stroke.Parent = frame
+	local knob = Instance.new("Frame")
+	knob.Name = "Knob"
+	knob.AnchorPoint = Vector2.new(0.5, 0.5)
+	knob.Position = UDim2.fromScale(0.5, 0.5)
+	knob.Size = UDim2.fromScale(0.42, 0.42)
+	knob.BackgroundColor3 = color
+	knob.BackgroundTransparency = 0.15
+	local kc = Instance.new("UICorner")
+	kc.CornerRadius = UDim.new(1, 0)
+	kc.Parent = knob
+	knob.Parent = frame
+	frame.Parent = parent
+	return {
+		frame = frame,
+		knob = knob,
+		state = { active = false, x = 0, y = 0, mag = 0 },
+		input = nil,
+		onStart = nil,
+		onEnd = nil,
+		enabled = true,
+	}
+end
+
+-- 画面の大きさに合わせて下の角に置く
+local function layout(left: Stick, right: Stick, gui: ScreenGui)
+	local size = gui.AbsoluteSize
+	local short = math.min(size.X, size.Y)
+	local d = math.clamp(short * 0.34, 120, 220)
+	local margin = d / 2 + 24
+	left.frame.Size = UDim2.fromOffset(d, d)
+	right.frame.Size = UDim2.fromOffset(d, d)
+	left.frame.Position = UDim2.new(0, margin, 1, -margin)
+	right.frame.Position = UDim2.new(1, -margin, 1, -margin - 10)
+end
+
+local function center(s: Stick): (Vector2, number)
+	local p = s.frame.AbsolutePosition
+	local sz = s.frame.AbsoluteSize
+	return p + sz / 2, sz.X / 2
+end
+
+local function update(s: Stick, pos: Vector2)
+	local c, r = center(s)
+	local dx, dy = pos.X - c.X, pos.Y - c.Y
+	local len = math.sqrt(dx * dx + dy * dy)
+	local clamped = math.min(len / r, 1)
+	local nx = if len > 0 then dx / len * clamped else 0
+	local ny = if len > 0 then dy / len * clamped else 0
+	s.knob.Position = UDim2.fromScale(0.5 + nx / 2, 0.5 + ny / 2)
+	local mag = if clamped < DEADZONE then 0 else (clamped - DEADZONE) / (1 - DEADZONE)
+	local km = if clamped > 0 then mag / clamped else 0
+	s.state.x = nx * km
+	s.state.y = -ny * km
+	s.state.mag = mag
+end
+
+local function reset(s: Stick)
+	s.state.active = false
+	s.state.x, s.state.y, s.state.mag = 0, 0, 0
+	s.input = nil
+	s.knob.Position = UDim2.fromScale(0.5, 0.5)
+end
+
+function Sticks.new(gui: ScreenGui): (Stick, Stick, () -> ())
+	local left = make(gui, "left", Color3.fromRGB(120, 200, 255))
+	local right = make(gui, "right", Color3.fromRGB(255, 200, 70))
+	local sticks = { left, right }
+	layout(left, right, gui)
+	local conns = {}
+	table.insert(conns, gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+		layout(left, right, gui)
+	end))
+
+	local function inPos(input: InputObject): Vector2
+		return Vector2.new(input.Position.X, input.Position.Y)
+	end
+
+	table.insert(conns, UserInputService.InputBegan:Connect(function(input, processed)
+		if processed then
+			return
+		end
+		local t = input.UserInputType
+		if t ~= Enum.UserInputType.Touch and t ~= Enum.UserInputType.MouseButton1 then
+			return
+		end
+		local pos = inPos(input)
+		for _, s in sticks do
+			if s.enabled and s.frame.Visible and not s.input then
+				local c, r = center(s)
+				if (pos - c).Magnitude <= r * 1.35 then
+					s.input = input
+					s.state.active = true
+					update(s, pos)
+					if s.onStart then
+						s.onStart()
+					end
+					break
+				end
+			end
+		end
+	end))
+
+	table.insert(conns, UserInputService.InputChanged:Connect(function(input)
+		for _, s in sticks do
+			if s.input then
+				local match = s.input == input
+					or (s.input.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement)
+				if match then
+					update(s, inPos(input))
+				end
+			end
+		end
+	end))
+
+	table.insert(conns, UserInputService.InputEnded:Connect(function(input)
+		for _, s in sticks do
+			if s.input == input then
+				local last = { active = false, x = s.state.x, y = s.state.y, mag = s.state.mag }
+				reset(s)
+				if s.onEnd then
+					s.onEnd(last)
+				end
+			end
+		end
+	end))
+
+	local function destroy()
+		for _, c in conns do
+			c:Disconnect()
+		end
+		left.frame:Destroy()
+		right.frame:Destroy()
+	end
+	return left, right, destroy
+end
+
+function Sticks.reset(s: Stick)
+	reset(s)
+end
+
+return Sticks
+]]></string>
+          </Properties>
+        </Item>
+        <Item class="ModuleScript" referent="15">
+          <Properties>
+            <string name="Name">Ui</string>
+            <string name="Source"><![CDATA[--!strict
+-- 画面の表示（レベル・コイン・レーンの情報・結果・毎日・おつかい・お店）。
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+local SoundService = game:GetService("SoundService")
+
+local Config = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("Config"))
+local Text = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("Text"))
+local T = Text.get
+
+local Ui = {}
+
+local FONT = Enum.Font.FredokaOne
+local GOLD = Color3.fromRGB(255, 205, 50)
+local DARK = Color3.fromRGB(28, 30, 38)
+local WHITE = Color3.fromRGB(255, 255, 255)
+local GREEN = Color3.fromRGB(70, 190, 90)
+local RED = Color3.fromRGB(230, 70, 70)
+
+local function mk(class: string, props: { [string]: any }, parent: Instance?): any
+	local o = Instance.new(class)
+	for k, v in props do
+		(o :: any)[k] = v
+	end
+	if parent then
+		o.Parent = parent
+	end
+	return o
+end
+
+local function round(o: Instance, r: number?)
+	mk("UICorner", { CornerRadius = UDim.new(0, r or 12) }, o)
+end
+
+local function label(parent: Instance, props: { [string]: any }): TextLabel
+	local base = {
+		BackgroundTransparency = 1,
+		Font = FONT,
+		TextColor3 = WHITE,
+		TextScaled = true,
+		Text = "",
+	}
+	for k, v in props do
+		base[k] = v
+	end
+	local l = mk("TextLabel", base, parent)
+	mk("UIStroke", { Thickness = 2, Color = Color3.fromRGB(0, 0, 0), Transparency = 0.4 }, l)
+	return l
+end
+
+local function button(parent: Instance, text: string, color: Color3, props: { [string]: any }?): TextButton
+	local base = {
+		BackgroundColor3 = color,
+		Font = FONT,
+		TextColor3 = WHITE,
+		TextScaled = true,
+		Text = text,
+		AutoButtonColor = true,
+	}
+	for k, v in props or {} do
+		base[k] = v
+	end
+	local b = mk("TextButton", base, parent)
+	round(b, 10)
+	mk("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4) }, b)
+	return b
+end
+
+local function playSound(id: string)
+	local s = Instance.new("Sound")
+	s.SoundId = id
+	s.Volume = 0.6
+	s.Parent = SoundService
+	s:Play()
+	s.Ended:Connect(function()
+		s:Destroy()
+	end)
+	task.delay(4, function()
+		if s.Parent then
+			s:Destroy()
+		end
+	end)
+end
+Ui.playSound = playSound
+
+-- サーバーから来た引数で "@key" は文字に置き換える
+function Ui.format(key: string, args: { any }?): string
+	local a = {}
+	for i, v in args or {} do
+		if type(v) == "string" and string.sub(v, 1, 1) == "@" then
+			a[i] = T(string.sub(v, 2))
+		else
+			a[i] = v
+		end
+	end
+	return T(key, table.unpack(a))
+end
+
+export type UiApi = {
+	gui: ScreenGui,
+	setState: (s: any) -> (),
+	setLane: (info: any?) -> (),
+	popup: (text: string, gold: boolean) -> (),
+	toast: (text: string) -> (),
+	showResult: (r: any) -> (),
+	hideResult: () -> (),
+	setTutorial: (step: number?) -> (),
+	celebrate: (text: string) -> (),
+	openPanel: (name: string?) -> (),
+	state: any,
+}
+
+function Ui.new(gui: ScreenGui, onAction: (string, any?) -> ()): UiApi
+	local api = {} :: any
+	api.gui = gui
+	api.state = nil
+
+	-- ---- 左上: レベル・コイン ----
+	local top = mk("Frame", { Name = "Top", BackgroundColor3 = DARK, BackgroundTransparency = 0.35, Position = UDim2.fromOffset(12, 12), Size = UDim2.fromOffset(300, 112) }, gui)
+	round(top)
+	local lvLabel = label(top, { Position = UDim2.fromOffset(10, 6), Size = UDim2.fromOffset(90, 30), TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = GOLD })
+	local coinLabel = label(top, { Position = UDim2.fromOffset(110, 6), Size = UDim2.fromOffset(180, 30), TextXAlignment = Enum.TextXAlignment.Right })
+	local barBg = mk("Frame", { BackgroundColor3 = Color3.fromRGB(60, 62, 75), Position = UDim2.fromOffset(10, 42), Size = UDim2.fromOffset(280, 14) }, top)
+	round(barBg, 7)
+	local bar = mk("Frame", { BackgroundColor3 = GREEN, Size = UDim2.fromScale(0, 1) }, barBg)
+	round(bar, 7)
+	local nextLabel = label(top, { Position = UDim2.fromOffset(10, 62), Size = UDim2.fromOffset(280, 20), TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = Color3.fromRGB(220, 220, 230) })
+	local playLabel = label(top, { Position = UDim2.fromOffset(10, 86), Size = UDim2.fromOffset(200, 18), TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = Color3.fromRGB(180, 230, 255) })
+	label(top, { Position = UDim2.fromOffset(220, 88), Size = UDim2.fromOffset(70, 14), TextXAlignment = Enum.TextXAlignment.Right, TextColor3 = Color3.fromRGB(150, 150, 160), Text = Config.VERSION })
+
+	-- ---- 左のボタン（毎日・おつかい・お店） ----
+	local side = mk("Frame", { Name = "Side", BackgroundTransparency = 1, Position = UDim2.fromOffset(12, 134), Size = UDim2.fromOffset(110, 170) }, gui)
+	mk("UIListLayout", { Padding = UDim.new(0, 8) }, side)
+	local dailyBtn = button(side, T("daily"), Color3.fromRGB(240, 150, 40), { Size = UDim2.fromOffset(110, 46) })
+	local questBtn = button(side, T("quests"), Color3.fromRGB(80, 150, 230), { Size = UDim2.fromOffset(110, 46) })
+	local shopBtn = button(side, T("shop"), Color3.fromRGB(150, 90, 200), { Size = UDim2.fromOffset(110, 46) })
+	local function dot(parent: Instance): Frame
+		local d = mk("Frame", { BackgroundColor3 = RED, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(1, -2, 0, 2), Size = UDim2.fromOffset(16, 16), Visible = false, ZIndex = 3 }, parent)
+		round(d, 8)
+		return d
+	end
+	local dailyDot = dot(dailyBtn)
+	local questDot = dot(questBtn)
+
+	-- ---- レーンの情報（上の真ん中） ----
+	local laneHud = mk("Frame", { Name = "LaneHud", AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 12), Size = UDim2.fromOffset(420, 64), BackgroundColor3 = DARK, BackgroundTransparency = 0.35, Visible = false }, gui)
+	round(laneHud)
+	local distLabel = label(laneHud, { Position = UDim2.fromOffset(10, 6), Size = UDim2.fromOffset(70, 30), TextColor3 = GOLD })
+	local arrowsLabel = label(laneHud, { Position = UDim2.fromOffset(90, 6), Size = UDim2.fromOffset(140, 30) })
+	local totalLabel = label(laneHud, { Position = UDim2.fromOffset(240, 6), Size = UDim2.fromOffset(170, 30) })
+	local windLabel = label(laneHud, { Position = UDim2.fromOffset(10, 38), Size = UDim2.fromOffset(400, 20), TextColor3 = Color3.fromRGB(180, 230, 255) })
+
+	local leaveBtn = button(gui, T("leave_lane"), Color3.fromRGB(90, 90, 105), { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 60), Size = UDim2.fromOffset(140, 40), Visible = false })
+	leaveBtn.Activated:Connect(function()
+		onAction("leave")
+	end)
+
+	-- 距離の切り替え
+	local distRow = mk("Frame", { Name = "DistRow", AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 84), Size = UDim2.fromOffset(4 * 92, 40), BackgroundTransparency = 1, Visible = false }, gui)
+	mk("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 8), HorizontalAlignment = Enum.HorizontalAlignment.Center }, distRow)
+	local distBtns: { [number]: TextButton } = {}
+	for _, d in Config.DISTANCES do
+		local b = button(distRow, T("distance", d.meters), Color3.fromRGB(70, 75, 90), { Size = UDim2.fromOffset(84, 40) })
+		b.Activated:Connect(function()
+			onAction("distance", d.meters)
+		end)
+		distBtns[d.meters] = b
+	end
+
+	-- ---- 真ん中の大きな文字 ----
+	local popupLabel = label(gui, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.38), Size = UDim2.fromOffset(520, 70), Visible = false, ZIndex = 5 })
+	local popupToken = 0
+
+	-- ---- お知らせ（右） ----
+	local toasts = mk("Frame", { Name = "Toasts", AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 110), Size = UDim2.fromOffset(340, 300), BackgroundTransparency = 1 }, gui)
+	mk("UIListLayout", { Padding = UDim.new(0, 6), HorizontalAlignment = Enum.HorizontalAlignment.Right }, toasts)
+
+	-- ---- チュートリアル ----
+	local tut = label(gui, { AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 132), Size = UDim2.fromOffset(620, 40), Visible = false, TextColor3 = GOLD, ZIndex = 4 })
+	local tutPc = label(gui, { AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 174), Size = UDim2.fromOffset(620, 22), Visible = false, TextColor3 = Color3.fromRGB(220, 220, 230), ZIndex = 4, Text = T("tut_pc") })
+
+	-- ---- パネル（共通の枠） ----
+	local panels: { [string]: Frame } = {}
+	local function panel(name: string, title: string, h: number): (Frame, Frame)
+		local f = mk("Frame", { Name = name, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(520, h), BackgroundColor3 = DARK, BackgroundTransparency = 0.05, Visible = false, ZIndex = 10 }, gui)
+		round(f, 16)
+		mk("UISizeConstraint", { MaxSize = Vector2.new(9999, 9999) }, f)
+		label(f, { Position = UDim2.fromOffset(20, 10), Size = UDim2.new(1, -140, 0, 40), Text = title, TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = GOLD, ZIndex = 11 })
+		local closeBtn = button(f, T("close"), Color3.fromRGB(90, 90, 105), { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -14, 0, 12), Size = UDim2.fromOffset(100, 36), ZIndex = 11 })
+		closeBtn.Activated:Connect(function()
+			f.Visible = false
+		end)
+		local body = mk("ScrollingFrame", { Position = UDim2.fromOffset(16, 60), Size = UDim2.new(1, -32, 1, -76), BackgroundTransparency = 1, ScrollBarThickness = 6, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ZIndex = 11 }, f)
+		mk("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, body)
+		panels[name] = f
+		return f, body
+	end
+
+	local function openPanel(name: string?)
+		for n, f in panels do
+			f.Visible = n == name
+		end
+		playSound(Config.SOUNDS.ui)
+	end
+	api.openPanel = openPanel
+	dailyBtn.Activated:Connect(function()
+		openPanel("daily")
+	end)
+	questBtn.Activated:Connect(function()
+		openPanel("quests")
+	end)
+	shopBtn.Activated:Connect(function()
+		openPanel("shop")
+	end)
+
+	local _, dailyBody = panel("daily", T("daily_title"), 330)
+	local _, questBody = panel("quests", T("quests_title"), 300)
+	local _, shopBody = panel("shop", T("shop_title"), 420)
+
+	local function row(parent: Instance, h: number, order: number): Frame
+		local r = mk("Frame", { Size = UDim2.new(1, -8, 0, h), BackgroundColor3 = Color3.fromRGB(48, 50, 62), LayoutOrder = order, ZIndex = 12 }, parent)
+		round(r, 10)
+		return r
+	end
+
+	-- ---- 毎日のごほうび ----
+	local function renderDaily(s: any)
+		dailyBody:ClearAllChildren()
+		mk("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, dailyBody)
+		local days = mk("Frame", { Size = UDim2.new(1, -8, 0, 110), BackgroundTransparency = 1, LayoutOrder = 1, ZIndex = 12 }, dailyBody)
+		mk("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6) }, days)
+		for i, amount in Config.DAILY_REWARDS do
+			local got = (i < s.daily.index) or (i == s.daily.index and not s.daily.canClaim)
+			local isNext = i == s.daily.index and s.daily.canClaim
+			local c = mk("Frame", { Size = UDim2.fromOffset(62, 104), BackgroundColor3 = if isNext then Color3.fromRGB(240, 150, 40) elseif got then Color3.fromRGB(60, 120, 70) else Color3.fromRGB(60, 62, 75), ZIndex = 12 }, days)
+			round(c, 10)
+			label(c, { Position = UDim2.fromOffset(4, 6), Size = UDim2.new(1, -8, 0, 22), Text = T("daily_day", i), ZIndex = 13 })
+			label(c, { Position = UDim2.fromOffset(4, 36), Size = UDim2.new(1, -8, 0, 30), Text = tostring(amount), TextColor3 = GOLD, ZIndex = 13 })
+			label(c, { Position = UDim2.fromOffset(4, 72), Size = UDim2.new(1, -8, 0, 22), Text = if i == 7 then "+ " .. T("trail_sun") elseif got then "OK" else "", ZIndex = 13 })
+		end
+		local btn = button(dailyBody, if s.daily.canClaim then T("daily_claim") else T("daily_done"), if s.daily.canClaim then GREEN else Color3.fromRGB(90, 90, 105), { Size = UDim2.new(1, -8, 0, 48), LayoutOrder = 2, ZIndex = 12 })
+		btn.Activated:Connect(function()
+			if s.daily.canClaim then
+				onAction("claimDaily")
+			end
+		end)
+		label(dailyBody, { Size = UDim2.new(1, -8, 0, 22), LayoutOrder = 3, Text = T("daily_note"), TextColor3 = Color3.fromRGB(190, 190, 200), ZIndex = 12 })
+	end
+
+	-- ---- 今日のおつかい ----
+	local function renderQuests(s: any)
+		questBody:ClearAllChildren()
+		mk("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, questBody)
+		for i, q in s.quests do
+			local r = row(questBody, 62, i)
+			label(r, { Position = UDim2.fromOffset(12, 6), Size = UDim2.new(1, -110, 0, 26), Text = T("quest_" .. q.id, q.goal), TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 13 })
+			local bg = mk("Frame", { Position = UDim2.fromOffset(12, 40), Size = UDim2.new(1, -110, 0, 12), BackgroundColor3 = Color3.fromRGB(70, 72, 85), ZIndex = 13 }, r)
+			round(bg, 6)
+			local fill = mk("Frame", { Size = UDim2.fromScale(math.clamp(q.progress / q.goal, 0, 1), 1), BackgroundColor3 = if q.done then GREEN else GOLD, ZIndex = 14 }, bg)
+			round(fill, 6)
+			label(r, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 8), Size = UDim2.fromOffset(86, 44), Text = if q.done then "OK" else (q.progress .. "/" .. q.goal .. "\n+" .. q.reward), TextColor3 = if q.done then GREEN else GOLD, ZIndex = 13 })
+		end
+	end
+
+	-- ---- お店 ----
+	local function renderShop(s: any)
+		shopBody:ClearAllChildren()
+		mk("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, shopBody)
+		local order = 0
+		local function nextOrder()
+			order += 1
+			return order
+		end
+		for _, b in Config.BOWS do
+			local r = row(shopBody, 56, nextOrder())
+			local sw = mk("Frame", { Position = UDim2.fromOffset(10, 10), Size = UDim2.fromOffset(36, 36), BackgroundColor3 = b.color, ZIndex = 13 }, r)
+			round(sw, 18)
+			label(r, { Position = UDim2.fromOffset(56, 8), Size = UDim2.new(1, -220, 0, 40), Text = T("bow_" .. b.id), TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 13 })
+			local owned = s.bows[b.id] == true
+			local text, color, act, val = "", Color3.fromRGB(90, 90, 105), nil :: string?, nil :: any
+			if owned and s.equipped == b.id then
+				text = T("equipped")
+			elseif owned then
+				text, color, act, val = T("equip"), GREEN, "equipBow", b.id
+			elseif b.pass then
+				local info = (Config.PASSES :: any)[b.pass]
+				text, color, act, val = (if info.id == 0 then T("soon") else T("pass_btn", info.price)), Color3.fromRGB(40, 160, 90), "buyPass", b.pass
+			elseif b.locked then
+				text = T("from_boss")
+			elseif s.level < b.level then
+				text = T("need_lv", b.level)
+			else
+				text, color, act, val = T("buy", b.price), Color3.fromRGB(200, 140, 30), "buyBow", b.id
+			end
+			local btn = button(r, text, color, { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0.5, 0), Size = UDim2.fromOffset(150, 40), ZIndex = 13 })
+			btn.Activated:Connect(function()
+				if act then
+					onAction(act, val)
+				end
+			end)
+		end
+		label(shopBody, { Size = UDim2.new(1, -8, 0, 30), LayoutOrder = nextOrder(), Text = T("trails_title"), TextColor3 = GOLD, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 12 })
+		local trailRow = mk("Frame", { Size = UDim2.new(1, -8, 0, 44), BackgroundTransparency = 1, LayoutOrder = nextOrder(), ZIndex = 12 }, shopBody)
+		mk("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 8) }, trailRow)
+		for _, t in { "", "sun", "rainbow" } do
+			local has = t == "" or s.trails[t] == true
+			local name = if t == "" then T("trail_none") else T("trail_" .. t)
+			local b = button(trailRow, name, if s.trail == t then GREEN elseif has then Color3.fromRGB(70, 75, 90) else Color3.fromRGB(50, 50, 58), { Size = UDim2.fromOffset(140, 44), ZIndex = 13 })
+			if not has then
+				b.TextTransparency = 0.5
+			end
+			b.Activated:Connect(function()
+				if has then
+					onAction("equipTrail", t)
+				end
+			end)
+		end
+		label(shopBody, { Size = UDim2.new(1, -8, 0, 30), LayoutOrder = nextOrder(), Text = T("passes_title"), TextColor3 = GOLD, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 12 })
+		local items = {
+			{ key = "coins2x", kind = "buyPass", name = T("pass_coins2x"), price = Config.PASSES.coins2x.price, id = Config.PASSES.coins2x.id, owned = s.passes.coins2x },
+			{ key = "trails", kind = "buyPass", name = T("pass_trails"), price = Config.PASSES.trails.price, id = Config.PASSES.trails.id, owned = s.passes.trails },
+			{ key = "coins_s", kind = "buyProduct", name = T("product_coins_s", Config.PRODUCTS.coins_s.coins), price = Config.PRODUCTS.coins_s.price, id = Config.PRODUCTS.coins_s.id, owned = false },
+			{ key = "coins_m", kind = "buyProduct", name = T("product_coins_m", Config.PRODUCTS.coins_m.coins), price = Config.PRODUCTS.coins_m.price, id = Config.PRODUCTS.coins_m.id, owned = false },
+		}
+		for _, it in items do
+			local r = row(shopBody, 52, nextOrder())
+			label(r, { Position = UDim2.fromOffset(14, 8), Size = UDim2.new(1, -190, 0, 36), Text = it.name, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 13 })
+			local text = if it.owned then "OK" elseif it.id == 0 then T("soon") else T("pass_btn", it.price)
+			local btn = button(r, text, if it.owned then Color3.fromRGB(90, 90, 105) else Color3.fromRGB(40, 160, 90), { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0.5, 0), Size = UDim2.fromOffset(150, 38), ZIndex = 13 })
+			btn.Activated:Connect(function()
+				if not it.owned then
+					onAction(it.kind, it.key)
+				end
+			end)
+		end
+	end
+
+	-- ---- 結果 ----
+	local result = mk("Frame", { Name = "Result", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.52), Size = UDim2.fromOffset(440, 300), BackgroundColor3 = DARK, BackgroundTransparency = 0.08, Visible = false, ZIndex = 8 }, gui)
+	round(result, 16)
+	local resTitle = label(result, { Position = UDim2.fromOffset(20, 12), Size = UDim2.new(1, -40, 0, 34), TextColor3 = GOLD, ZIndex = 9 })
+	local resScore = label(result, { Position = UDim2.fromOffset(20, 52), Size = UDim2.new(1, -40, 0, 56), ZIndex = 9 })
+	local resHits = label(result, { Position = UDim2.fromOffset(20, 110), Size = UDim2.new(1, -40, 0, 22), TextColor3 = Color3.fromRGB(200, 200, 210), ZIndex = 9 })
+	local resGain = label(result, { Position = UDim2.fromOffset(20, 138), Size = UDim2.new(1, -40, 0, 28), TextColor3 = GOLD, ZIndex = 9 })
+	local resExtra = label(result, { Position = UDim2.fromOffset(20, 170), Size = UDim2.new(1, -40, 0, 50), TextColor3 = Color3.fromRGB(140, 230, 140), ZIndex = 9 })
+	local againBtn = button(result, T("again"), GREEN, { AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -16), Size = UDim2.fromOffset(200, 50), ZIndex = 9 })
+	againBtn.Activated:Connect(function()
+		onAction("again")
+	end)
+
+	-- ---- 更新 ----
+	local laneInfo: any = nil
+
+	local function refreshDistButtons()
+		local s = api.state
+		local show = laneInfo ~= nil and (laneInfo.phase == "result" or (laneInfo.phase == "aim" and laneInfo.arrowsLeft == Config.ARROWS_PER_ROUND))
+		distRow.Visible = show
+		if not show then
+			return
+		end
+		for _, d in Config.DISTANCES do
+			local b = distBtns[d.meters]
+			local unlocked = s ~= nil and s.level >= d.level
+			b.Text = if unlocked then T("distance", d.meters) else T("locked_lv", d.level)
+			b.BackgroundColor3 = if laneInfo.meters == d.meters then GOLD elseif unlocked then Color3.fromRGB(70, 75, 90) else Color3.fromRGB(45, 45, 52)
+			b.TextColor3 = if laneInfo.meters == d.meters then DARK else WHITE
+		end
+	end
+
+	function api.setState(s: any)
+		api.state = s
+		lvLabel.Text = T("level", s.level)
+		coinLabel.Text = T("coins", s.coins)
+		bar.Size = UDim2.fromScale(math.clamp(s.xp / math.max(s.xpNext, 1), 0, 1), 1)
+		-- 次の目標（距離か弓）
+		local nextText = ""
+		local bestLv = math.huge
+		for _, d in Config.DISTANCES do
+			if d.level > s.level and d.level < bestLv then
+				bestLv = d.level
+				nextText = T("next_unlock_dist", d.level, d.meters)
+			end
+		end
+		for _, b in Config.BOWS do
+			if b.price > 0 and b.level > s.level and b.level < bestLv then
+				bestLv = b.level
+				nextText = T("next_unlock_bow", b.level, T("bow_" .. b.id))
+			end
+		end
+		nextLabel.Text = nextText
+		dailyDot.Visible = s.daily.canClaim
+		local anyOpen = false
+		for _, q in s.quests do
+			if not q.done then
+				anyOpen = true
+			end
+		end
+		questDot.Visible = anyOpen
+		renderDaily(s)
+		renderQuests(s)
+		renderShop(s)
+		refreshDistButtons()
+	end
+
+	-- 遊んだ時間の残りは毎秒数える
+	task.spawn(function()
+		while gui.Parent do
+			local s = api.state
+			if s and s.playtimeNext then
+				s.playtimeNext = math.max(0, s.playtimeNext - 1)
+				local sec = math.floor(s.playtimeNext)
+				playLabel.Text = T("playtime_next", sec // 60, sec % 60)
+			else
+				playLabel.Text = ""
+			end
+			task.wait(1)
+		end
+	end)
+
+	function api.setLane(info: any?)
+		laneInfo = info
+		local inLane = info ~= nil
+		laneHud.Visible = inLane
+		leaveBtn.Visible = inLane
+		if info then
+			distLabel.Text = T("distance", info.meters)
+			local dots = ""
+			for i = 1, Config.ARROWS_PER_ROUND do
+				dots ..= if i <= info.arrowsLeft then "●" else "○"
+			end
+			arrowsLabel.Text = dots
+			totalLabel.Text = T("total", info.score)
+			local w = info.wind / Config.STUDS_PER_METER
+			if math.abs(w) < 0.05 then
+				windLabel.Text = T("wind_none")
+			else
+				windLabel.Text = T("wind", if w > 0 then "→" else "←", math.abs(w))
+			end
+		end
+		refreshDistButtons()
+	end
+
+	function api.popup(text: string, gold: boolean)
+		popupToken += 1
+		local my = popupToken
+		popupLabel.Text = text
+		popupLabel.TextColor3 = if gold then GOLD else WHITE
+		popupLabel.Visible = true
+		popupLabel.Size = UDim2.fromOffset(380, 50)
+		TweenService:Create(popupLabel, TweenInfo.new(0.25, Enum.EasingStyle.Back), { Size = UDim2.fromOffset(520, 70) }):Play()
+		task.delay(1.1, function()
+			if popupToken == my then
+				popupLabel.Visible = false
+			end
+		end)
+	end
+
+	function api.toast(text: string)
+		local f = mk("Frame", { Size = UDim2.fromOffset(330, 40), BackgroundColor3 = DARK, BackgroundTransparency = 0.2 }, toasts)
+		round(f, 10)
+		label(f, { Position = UDim2.fromOffset(10, 4), Size = UDim2.new(1, -20, 1, -8), Text = text, TextColor3 = GOLD })
+		task.delay(3.5, function()
+			f:Destroy()
+		end)
+	end
+
+	function api.showResult(r: any)
+		resTitle.Text = T("result_title") .. "  " .. T("distance", r.meters)
+		resScore.Text = T("result_score", r.score, r.max)
+		local hits = {}
+		for _, h in r.hits do
+			table.insert(hits, tostring(h))
+		end
+		resHits.Text = table.concat(hits, " + ")
+		resGain.Text = T("result_coins", r.coins) .. "   " .. T("result_xp", r.xp)
+		local extra = {}
+		if r.newBest then
+			table.insert(extra, T("new_best"))
+		end
+		if r.friend then
+			table.insert(extra, T("friend_bonus"))
+		end
+		for _, lv in r.levelUps do
+			table.insert(extra, T("level_up", lv))
+		end
+		for _, m in r.unlockedDists do
+			table.insert(extra, T("unlocked_dist", m))
+		end
+		for _, id in r.unlockedBows do
+			table.insert(extra, T("unlocked_bow", T("bow_" .. id)))
+		end
+		resExtra.Text = table.concat(extra, "\n")
+		result.Visible = true
+		if r.newBest or #r.levelUps > 0 then
+			api.celebrate(if #r.levelUps > 0 then T("level_up", r.levelUps[#r.levelUps]) else T("new_best"))
+		end
+	end
+
+	function api.hideResult()
+		result.Visible = false
+	end
+
+	function api.setTutorial(step: number?)
+		if not step then
+			tut.Visible = false
+			tutPc.Visible = false
+			return
+		end
+		tut.Text = T("tut" .. step)
+		tut.Visible = true
+		tutPc.Visible = step <= 2
+	end
+
+	-- 紙吹雪と大きな文字
+	function api.celebrate(text: string)
+		api.popup(text, true)
+		local size = gui.AbsoluteSize
+		local colors = { GOLD, RED, Color3.fromRGB(80, 170, 255), GREEN, Color3.fromRGB(255, 120, 200) }
+		for _ = 1, 60 do
+			local x = math.random() * size.X
+			local c = mk("Frame", { Size = UDim2.fromOffset(math.random(8, 14), math.random(10, 18)), Position = UDim2.fromOffset(x, -20), BackgroundColor3 = colors[math.random(1, #colors)], Rotation = math.random(0, 360), ZIndex = 20 }, gui)
+			local dur = 1.6 + math.random() * 1.2
+			TweenService:Create(c, TweenInfo.new(dur, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { Position = UDim2.fromOffset(x + math.random(-120, 120), size.Y + 30), Rotation = c.Rotation + math.random(-360, 360) }):Play()
+			task.delay(dur, function()
+				c:Destroy()
+			end)
+		end
+		playSound(Config.SOUNDS.hit)
+	end
+
+	return api :: UiApi
+end
+
+return Ui
+]]></string>
+          </Properties>
+        </Item>
+      </Item>
+    </Item>
+  </Item>
+  <Item class="Workspace" referent="16">
+    <Properties>
+      <string name="Name">Workspace</string>
+      <bool name="FilteringEnabled">true</bool>
+      <bool name="NeedsPivotMigration">false</bool>
+    </Properties>
+  </Item>
+</roblox>

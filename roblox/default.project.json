@@ -1,0 +1,23 @@
+{
+  "name": "ArcheryWorld",
+  "tree": {
+    "$className": "DataModel",
+    "ReplicatedStorage": {
+      "Shared": { "$path": "src/shared" }
+    },
+    "ServerScriptService": {
+      "Server": { "$path": "src/server" }
+    },
+    "StarterPlayer": {
+      "StarterPlayerScripts": {
+        "Client": { "$path": "src/client" }
+      }
+    },
+    "Lighting": {
+      "$properties": { "Technology": "Future", "ClockTime": 14 }
+    },
+    "Workspace": {
+      "$properties": { "FilteringEnabled": true }
+    }
+  }
+}
